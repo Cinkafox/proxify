@@ -25,6 +25,12 @@ public sealed class GuiSettings
     /// <summary>Имя сервера для SNI в ClientHello режима quic.</summary>
     public string QuicServerName { get; set; } = "";
 
+    /// <summary>
+    /// TCP-порт экспорта метрик Prometheus (GET /metrics). Пусто — метрики
+    /// выключены: счётчики накапливаются, но никто их не забирает.
+    /// </summary>
+    public string MetricsPort { get; set; } = "";
+
     private static string GetPath()
     {
         var dir = Path.Combine(

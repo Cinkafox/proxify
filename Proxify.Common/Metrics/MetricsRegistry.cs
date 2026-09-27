@@ -72,6 +72,21 @@ public sealed class MetricsRegistry
         }
     }
 
+    /// <summary>
+    /// Возвращает уже зарегистрированную метрику по имени или <c>null</c>, если
+    /// такой метрики нет. Нужен потребителям, которые читают значения (например,
+    /// окну GUI): значение серии доступно через <c>For()</c>, поэтому пересоздавать
+    /// метрику ради чтения не нужно. Параметры <c>help</c> и метки у уже
+    /// зарегистрированной метрики игнорируются.
+    /// </summary>
+    public Metric? Find(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+
+        lock (_sync)
+            return _metrics.GetValueOrDefault(name);
+    }
+
     /// <summary>Формирует текстовый ответ для <c>GET /metrics</c>.</summary>
     public string Scrape()
     {

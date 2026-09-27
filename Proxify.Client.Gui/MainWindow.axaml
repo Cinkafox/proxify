@@ -12,6 +12,9 @@
             <Setter Property="AcceptsReturn" Value="True" />
             <Setter Property="TextWrapping" Value="NoWrap" />
         </Style>
+        <Style Selector="TextBlock.mono">
+            <Setter Property="FontFamily" Value="Consolas, DejaVu Sans Mono, monospace" />
+        </Style>
         <Style Selector="Border.group">
             <Setter Property="BorderBrush" Value="#999999" />
             <Setter Property="BorderThickness" Value="1" />
@@ -24,7 +27,7 @@
         </Style>
     </Window.Styles>
 
-    <TabControl>
+    <TabControl x:Name="MainTabs" SelectionChanged="MainTabs_OnSelectionChanged">
         <!-- Вкладка «Клиент» -->
         <TabItem Header="Клиент">
             <Grid RowDefinitions="Auto,175,Auto,*" Margin="8">
@@ -62,8 +65,7 @@
                                        VerticalAlignment="Center" Margin="0,0,8,4" />
                             <TextBox Grid.Row="3" Grid.Column="1"
                                      x:Name="QuicServerNameBox"
-                                     Watermark="например, www.cloudflare.com"
-                                     Margin="0,0,0,4" />
+                                     Watermark="например, www.cloudflare.com" />
                         </Grid>
                     </StackPanel>
                 </Border>
@@ -128,6 +130,19 @@
                     </Grid>
                 </Border>
 
+            </Grid>
+        </TabItem>
+        <!-- Вкладка «Метрики» -->
+        <TabItem Header="Метрики" x:Name="MetricsTab">
+            <Grid RowDefinitions="Auto,Auto,*" Margin="8">
+                <!-- Значения -->
+                <Border Classes="group" Grid.Row="1">
+                    <StackPanel Spacing="4" Margin="2">
+                        <TextBlock Classes="groupHeader" Text="Значения" />
+                        <TextBlock Classes="mono" x:Name="MetricsSummaryText"
+                                   Text="Метрики появятся после запуска сеанса." />
+                    </StackPanel>
+                </Border>
             </Grid>
         </TabItem>
     </TabControl>

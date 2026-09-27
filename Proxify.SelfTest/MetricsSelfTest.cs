@@ -27,6 +27,7 @@ internal static class MetricsSelfTest
         failures += CheckServerLabels();
         failures += CheckExporterDisabled();
         failures += CheckHttpEndpoints();
+        failures += CheckFindByName();
 
         Console.WriteLine();
         return failures;
@@ -310,6 +311,34 @@ internal static class MetricsSelfTest
 
         return Expect(Task.WaitAll(tasks, TimeSpan.FromSeconds(20)) && tasks.All(t => t.Result),
             "все параллельные запросы получили ответ");
+    }
+
+    /// <summary>Чтение значений по имени метрики без её пересоздания.</summary>
+    private static int CheckFindByName()
+    {
+        Console.WriteLine("[12] Поиск метрики по имени (MetricsRegistry.Find)");
+        using var metrics = new TunnelMetrics(MetricsRole.Client, perClientLabels: false);
+        metrics.ForClient("client").CountPacketsOut(64);
+        metrics.Process.SetQueueDepth(3);
+
+        var registry = metrics.Registry;
+        // Метрики туннеля клиента регистрируются без меток, поэтому For() — это
+        // единственная серия; серверные ручки процесса так же однозначны.
+        var bytesOut = registry.Find("proxify_tunnel_bytes_out_total") as Counter;
+        var queue = registry.Find("proxify_tunnel_work_queue_depth") as Gauge;
+        var frameBytes = registry.Find("proxify_tunnel_frame_bytes") as Histogram;
+
+        return Expect(
+            bytesOut != null
+            && bytesOut.For().Value == 64
+            && queue != null
+            && Math.Abs(queue.For().Value - 3) < 1e-9
+            && frameBytes != null
+            && frameBytes.For().Count == 1
+            && Math.Abs(frameBytes.For().Sum - 64) < 1e-9
+            && registry.Find("proxify_metrics_up") == null
+            && registry.Find("proxify_tunnel_frames_nope_total") == null,
+            "метрика находится по имени, значения читаются, неизвестное имя даёт null");
     }
 
     /// <summary>
