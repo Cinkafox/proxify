@@ -12,15 +12,15 @@ namespace Proxify.Server.Sessions;
 /// <summary>
 /// Данные одного зарегистрированного прокси-клиента на прокси-сервере (машина A).
 ///
-/// Хранит только состояние: конфиг из server.yml, зарегистрированный публичный
-/// ключ, сокет игроков (UDP — порт <see cref="ClientConfig.Port"/> для UDP-правила,
-/// либо TCP-прослушиватель для TCP-правила) и активную сессию туннеля (адрес
-/// клиента + сессионный ключ). Обработкой кадров и пакетов занимается
-/// <see cref="ProxySession"/>.
+/// Хранит только состояние: конфиг из server.yml (список правил
+/// <see cref="ClientConfig.Rules"/>), зарегистрированный публичный ключ, сокеты
+/// игроков (по одному UDP-сокету на UDP-правило и по одному TCP-слушателю на
+/// TCP-правило) и активную сессию туннеля (адрес клиента + сессионный ключ).
+/// Обработкой кадров и пакетов занимается <see cref="ProxySession"/>.
 ///
-/// TCP и UDP разделены конфигом: клиент — либо UDP-правило (с подменой реального
-/// IP), либо TCP-правило. Для UDP-клиента создаётся <see cref="Udp"/>, для
-/// TCP-клиента — <see cref="TcpListener"/> на том же <see cref="ClientConfig.Port"/>.
+/// Один клиент может обслуживать несколько правил: и UDP (с подменой реального
+/// IP), и TCP (релей). Индекс правила (<see cref="PortRule.Index"/>) используется
+/// для маршрутизации кадров туннеля и хранится в самом правиле.
 /// </summary>
 public sealed class ClientSession : IDisposable
 {
@@ -31,11 +31,17 @@ public sealed class ClientSession : IDisposable
     public ClientConfig Config { get; }
     public ECDsa RegisteredKey { get; }
 
-    /// <summary>UDP-сокет игроков (только для UDP-правила; у TCP-клиента null).</summary>
-    public ITunnelTransport? Udp { get; }
+    /// <summary>
+    /// UDP-сокеты игроков, индексированные по <see cref="PortRule.Index"/>; null
+    /// для TCP-правил.
+    /// </summary>
+    public UdpTunnelTransport?[] UdpByRule { get; }
 
-    /// <summary>TCP-прослушиватель игроков (только для TCP-правила; у UDP-клиента null).</summary>
-    public ITransport? TcpListener { get; }
+    /// <summary>
+    /// TCP-слушатели игроков, индексированные по <see cref="PortRule.Index"/>; null
+    /// для UDP-правил.
+    /// </summary>
+    public TcpListenerTransport?[] TcpByRule { get; }
 
     /// <summary>TCP-соединения реальных клиентов: connId -> сокет.</summary>
     public ConcurrentDictionary<uint, TcpClient> TcpClients { get; } = new();
@@ -57,10 +63,17 @@ public sealed class ClientSession : IDisposable
     {
         Config = config;
         RegisteredKey = TunnelKeys.ImportPublicPem(config.PublicKeyPem);
-        if (config.Protocol == TunnelProtocol.Tcp)
-            TcpListener = new TcpListenerTransport(config.Port);
-        else
-            Udp = new UdpTunnelTransport(new IPEndPoint(IPAddress.Any, config.Port));
+
+        UdpByRule = new UdpTunnelTransport?[config.Rules.Count];
+        TcpByRule = new TcpListenerTransport?[config.Rules.Count];
+
+        foreach (var rule in config.Rules)
+        {
+            if (rule.IsTcp)
+                TcpByRule[rule.Index] = new TcpListenerTransport(rule.PublicPort);
+            else
+                UdpByRule[rule.Index] = new UdpTunnelTransport(new IPEndPoint(IPAddress.Any, rule.PublicPort));
+        }
     }
 
     /// <summary>
@@ -81,9 +94,15 @@ public sealed class ClientSession : IDisposable
     public void Dispose()
     {
         RegisteredKey.Dispose();
-        Udp?.Dispose();
-        TcpListener?.Stop();
-        TcpListener?.Dispose();
+
+        foreach (var udp in UdpByRule)
+            udp?.Dispose();
+        foreach (var listener in TcpByRule)
+        {
+            listener?.Stop();
+            listener?.Dispose();
+        }
+
         foreach (var client in TcpClients.Values)
             client.Close();
         foreach (var sender in TcpSenders.Values)

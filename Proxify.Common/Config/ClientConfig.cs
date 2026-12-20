@@ -6,17 +6,16 @@ namespace Proxify.Common.Config;
 /// <summary>
 /// Конфигурация одного прокси-клиента (машина B).
 ///
-/// Полная конфигурация задаётся в YAML-конфиге прокси-сервера (машина A): каждый
-/// блок конфига — отдельный клиент, ключ правила задаёт протокол и порты
-/// (<see cref="Port"/>, <see cref="GamePort"/>, <see cref="Protocol"/>). Сервер
-/// слушает на порту <see cref="Port"/> пакеты игроков (UDP) или TCP-подключения
-/// (<see cref="Protocol"/>), знает адрес игрового сервера машины B и пересылает
-/// клиенту нужные параметры кадром AuthAck. Клиент хранит только адрес сервера
-/// и свой закрытый ключ.
+/// Полная конфигурация задаётся в YAML-конфиге прокси-сервера (машина A). Один
+/// клиент — одна пара ключей и список правил <see cref="Rules"/> (одно или
+/// несколько; UDP и TCP могут сосуществовать). Сервер слушает публичные порты
+/// каждого правила, знает адрес игрового сервера машины B и пересылает клиенту
+/// нужные параметры кадром AuthAck. Клиент хранит только адрес сервера и свой
+/// закрытый ключ.
 ///
 /// По туннелю (в «доказательстве» AuthAck) передаётся только та часть, которая
-/// нужна клиенту: gameIp, gamePort, флаги capture/aliases/tcp. Не передаются
-/// <see cref="Port"/> (это порт сервера) и публичный ключ.
+/// нужна клиенту: список правил (протокол, gameIp, gamePort, флаги
+/// capture/aliases, публичный порт). Публичный ключ не передаётся.
 /// </summary>
 public sealed class ClientConfig
 {
@@ -24,60 +23,66 @@ public sealed class ClientConfig
     public const byte FlagAliases = 0x02;
     public const byte FlagTcp = 0x04;
 
-    /// <summary>Имя клиента (только для диагностики; по туннелю не передаётся).</summary>
+    /// <summary>Максимальное число правил у одного клиента (ширина поля в proof — 1 байт).</summary>
+    public const int MaxRules = 255;
+
+    /// <summary>Имя клиента (для логов и меток метрик; по туннелю не передаётся).</summary>
     public string? Name { get; set; }
 
     /// <summary>Публичный ключ клиента (SPKI PEM); только на сервере.</summary>
     public string PublicKeyPem { get; set; } = "";
 
-    /// <summary>Порт на машине A, на который подключаются игроки этого клиента (UDP или TCP).</summary>
-    public int Port { get; set; }
+    /// <summary>Правила проксирования этого клиента (1..N).</summary>
+    public List<PortRule> Rules { get; } = new();
 
-    /// <summary>IP игрового сервера на машине B (видимый прокси-клиенту).</summary>
-    public IPAddress GameIp { get; set; } = IPAddress.Any;
+    /// <summary>true, если у клиента есть хотя бы одно TCP-правило.</summary>
+    public bool HasTcp => Rules.Any(static r => r.IsTcp);
 
-    /// <summary>UDP- или TCP-порт игрового сервера на машине B.</summary>
-    public ushort GamePort { get; set; }
-
-    /// <summary>Перехватывать ответы игрового сервера (raw-сниффер) на машине B.</summary>
-    public bool CaptureReplies { get; set; } = true;
-
-    /// <summary>Добавлять IP игроков в loopback-алиасы на машине B.</summary>
-    public bool LoopbackAliases { get; set; } = true;
-
-    /// <summary>
-    /// Протокол правила: <see cref="TunnelProtocol.Udp"/> — UDP-проксирование с подменой
-    /// реального IP (публичный порт <see cref="Port"/> на машине A открывается по UDP,
-    /// игровой <see cref="GamePort"/> тоже UDP); <see cref="TunnelProtocol.Tcp"/> — TCP-релей
-    /// (TCP-порт на машине A -> TCP-порт игрового сервера). TCP и UDP разделены:
-    /// каждое правило конфига — отдельный клиент.
-    /// </summary>
-    public TunnelProtocol Protocol { get; set; } = TunnelProtocol.Udp;
+    /// <summary>true, если у клиента есть хотя бы одно UDP-правило.</summary>
+    public bool HasUdp => Rules.Any(static r => !r.IsTcp);
 
     /// <summary>
     /// Шифрует «доказательство» для AuthAck сессионным ключом.
-    /// Открытый текст: [16] nonce клиента [1] флаги [4] gameIp [2] gamePort.
-    /// Для TCP-клиента (флаг 0x04) gameIp/gamePort — адрес TCP-игрового сервера.
+    /// Открытый текст: [16] nonce клиента [1] число правил N, затем N записей по 9 байт:
+    ///   [1] флаги (бит 0 = capture, бит 1 = aliases, бит 2 = tcp)
+    ///   [4] gameIp (big endian)
+    ///   [2] gamePort (big endian)
+    ///   [2] publicPort (big endian)
     /// </summary>
     public byte[] EncodeProof(byte[] clientNonce, TunnelCipher cipher)
     {
-        var flags = (byte)((CaptureReplies ? FlagCapture : 0) |
-                           (LoopbackAliases ? FlagAliases : 0) |
-                           (Protocol == TunnelProtocol.Tcp ? FlagTcp : 0));
+        if (Rules.Count == 0 || Rules.Count > MaxRules)
+            throw new InvalidOperationException($"Число правил клиента должно быть от 1 до {MaxRules}.");
 
-        var ip = GameIp.GetAddressBytes();
-        var plain = new byte[16 + 1 + 4 + 2];
+        var plain = new byte[16 + 1 + Rules.Count * 9];
         clientNonce.CopyTo(plain, 0);
-        plain[16] = flags;
-        Array.Copy(ip, 0, plain, 17, 4);
-        plain[21] = (byte)(GamePort >> 8);
-        plain[22] = (byte)GamePort;
+        plain[16] = (byte)Rules.Count;
+
+        var o = 17;
+        foreach (var rule in Rules)
+        {
+            plain[o++] = (byte)((rule.CaptureReplies ? FlagCapture : 0) |
+                                (rule.LoopbackAliases ? FlagAliases : 0) |
+                                (rule.IsTcp ? FlagTcp : 0));
+
+            var ip = rule.GameIp.GetAddressBytes();
+            if (ip.Length != 4)
+                throw new InvalidOperationException("Поддерживается только IPv4.");
+            Array.Copy(ip, 0, plain, o, 4);
+            o += 4;
+
+            plain[o++] = (byte)(rule.GamePort >> 8);
+            plain[o++] = (byte)rule.GamePort;
+            plain[o++] = (byte)(rule.PublicPort >> 8);
+            plain[o++] = (byte)rule.PublicPort;
+        }
+
         return cipher.Wrap(plain);
     }
 
     /// <summary>
     /// Расшифровывает «доказательство» из AuthAck и проверяет echo nonce.
-    /// Заполняет только поля, передаваемые по туннелю.
+    /// Заполняет список правил <see cref="Rules"/> (в порядке, заданном сервером).
     /// </summary>
     public static bool TryDecodeProof(byte[] clientNonce, TunnelCipher cipher, ReadOnlySpan<byte> wrappedProof, out ClientConfig config)
     {
@@ -85,16 +90,41 @@ public sealed class ClientConfig
 
         if (!cipher.TryUnwrap(wrappedProof, out var plain))
             return false;
-        if (plain.Length != 16 + 1 + 4 + 2)
+        if (plain.Length < 17)
             return false;
         if (!plain.AsSpan(0, 16).SequenceEqual(clientNonce))
             return false;
 
-        config.CaptureReplies = (plain[16] & FlagCapture) != 0;
-        config.LoopbackAliases = (plain[16] & FlagAliases) != 0;
-        config.Protocol = (plain[16] & FlagTcp) != 0 ? TunnelProtocol.Tcp : TunnelProtocol.Udp;
-        config.GameIp = new IPAddress(plain.AsSpan(17, 4).ToArray());
-        config.GamePort = (ushort)((plain[21] << 8) | plain[22]);
+        var count = plain[16];
+        if (plain.Length != 17 + count * 9)
+            return false;
+
+        var o = 17;
+        for (var i = 0; i < count; i++)
+        {
+            var flags = plain[o++];
+
+            var ip = new byte[4];
+            Array.Copy(plain, o, ip, 0, 4);
+            o += 4;
+
+            var gamePort = (ushort)((plain[o] << 8) | plain[o + 1]);
+            o += 2;
+            var publicPort = (plain[o] << 8) | plain[o + 1];
+            o += 2;
+
+            config.Rules.Add(new PortRule
+            {
+                Protocol = (flags & FlagTcp) != 0 ? TunnelProtocol.Tcp : TunnelProtocol.Udp,
+                GameIp = new IPAddress(ip),
+                GamePort = gamePort,
+                PublicPort = publicPort,
+                CaptureReplies = (flags & FlagCapture) != 0,
+                LoopbackAliases = (flags & FlagAliases) != 0,
+                Index = (byte)i,
+            });
+        }
+
         return true;
     }
 }

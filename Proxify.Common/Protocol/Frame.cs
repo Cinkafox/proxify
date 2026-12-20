@@ -35,6 +35,7 @@ namespace Proxify.Common.Protocol;
 ///
 ///   [2 байта]  magic = 0xC0DE
 ///   [1 байт ]  тип = 0x01
+///   [1 байт ]  индекс правила (0..N-1) — куда направить пакет на игровом сервере
 ///   [4 байта]  IPv4-адрес реального клиента (big endian)
 ///   [2 байта]  UDP-порт реального клиента (big endian)
 ///   [2 байта]  длина полезной нагрузки (big endian)
@@ -42,7 +43,7 @@ namespace Proxify.Common.Protocol;
 ///
 /// Тело TCP-кадров (расшифрованный текст, все поля big endian):
 ///
-///   TcpOpen (0x05): [4] IPv4 реального клиента [2] TCP-порт [4] connId
+///   TcpOpen (0x05): [1] индекс правила [4] IPv4 реального клиента [2] TCP-порт [4] connId
 ///   TcpData (0x06): [4] connId [4] порядковый номер (seq) [N] данные
 ///   TcpClose(0x07): [4] connId
 ///   TcpAck  (0x0A): [4] connId [4] ackSeq (следующий ожидаемый порядковый номер)
@@ -77,9 +78,10 @@ public static class Frame
     public const byte TypeTcpAck = 0x0A;
 
     public const int HeaderLength = 3;
-    public const int InnerHeaderLength = 11;
+    public const int InnerHeaderLength = 12;
     public const int TcpHeaderLength = 4;
     public const int TcpDataHeaderLength = 8;
+    public const int TcpOpenBodyLength = 11;
 
     /// <summary>Длина тела кадра AUTH: версия + X + Y + nonce + подпись.</summary>
     public const int AuthBodyLength = 1 + 32 + 32 + 16 + 64;
@@ -89,10 +91,10 @@ public static class Frame
     /// иначе формируется незашифрованный кадр (тип 0x01).
     /// </summary>
     public static byte[] EncodeData(
-        IPAddress clientIp, ushort clientPort,
+        IPAddress clientIp, ushort clientPort, byte ruleIndex,
         ReadOnlySpan<byte> payload, TunnelCipher? cipher)
     {
-        var inner = BuildDataFrame(clientIp, clientPort, payload);
+        var inner = BuildDataFrame(clientIp, clientPort, ruleIndex, payload);
 
         if (cipher == null)
         {
@@ -113,10 +115,11 @@ public static class Frame
     /// </summary>
     public static bool TryDecodeData(
         byte[] buffer, int length, TunnelCipher? cipher,
-        out IPAddress clientIp, out ushort clientPort, out byte[] payload)
+        out IPAddress clientIp, out ushort clientPort, out byte ruleIndex, out byte[] payload)
     {
         clientIp = IPAddress.Any;
         clientPort = 0;
+        ruleIndex = 0;
         payload = Array.Empty<byte>();
 
         if (buffer == null || length < HeaderLength)
@@ -129,7 +132,7 @@ public static class Frame
         var type = buffer[o++];
         if (type == TypeData)
         {
-            return TryDecodeDataFrame(buffer, length, out clientIp, out clientPort, out payload);
+            return TryDecodeDataFrame(buffer, length, out clientIp, out clientPort, out ruleIndex, out payload);
         }
 
         if (type == TypeDataEncrypted)
@@ -140,7 +143,7 @@ public static class Frame
             if (!cipher.TryUnwrap(buffer.AsSpan(o, length - o), out var inner))
                 return false;
 
-            return TryDecodeDataFrame(inner, inner.Length, out clientIp, out clientPort, out payload);
+            return TryDecodeDataFrame(inner, inner.Length, out clientIp, out clientPort, out ruleIndex, out payload);
         }
 
         return false;
@@ -294,17 +297,19 @@ public static class Frame
 
     /// <summary>
     /// Собирает TCP-кадр открытия соединения (сервер -> клиент).
-    /// Тело: [4] IPv4 реального клиента [2] TCP-порт [4] connId.
+    /// Тело: [1] индекс правила [4] IPv4 реального клиента [2] TCP-порт [4] connId.
     /// </summary>
-    public static byte[] EncodeTcpOpen(IPAddress clientIp, ushort clientPort, uint connId, TunnelCipher? cipher)
+    public static byte[] EncodeTcpOpen(byte ruleIndex, IPAddress clientIp, ushort clientPort, uint connId, TunnelCipher? cipher)
     {
-        var body = new byte[10];
+        var body = new byte[TcpOpenBodyLength];
         var o = 0;
+
+        body[o++] = ruleIndex;
 
         var ip = clientIp.GetAddressBytes();
         if (ip.Length != 4)
             throw new ArgumentException("Поддерживается только IPv4.", nameof(clientIp));
-        Array.Copy(ip, 0, body, 0, 4);
+        Array.Copy(ip, 0, body, o, 4);
         o += 4;
 
         WriteU16(body, ref o, clientPort);
@@ -317,16 +322,18 @@ public static class Frame
     /// </summary>
     public static bool TryDecodeTcpOpen(
         byte[] buffer, int length, TunnelCipher? cipher,
-        out IPAddress clientIp, out ushort clientPort, out uint connId)
+        out byte ruleIndex, out IPAddress clientIp, out ushort clientPort, out uint connId)
     {
+        ruleIndex = 0;
         clientIp = IPAddress.Any;
         clientPort = 0;
         connId = 0;
 
-        if (!TryDecodeControl(buffer, length, TypeTcpOpen, cipher, out var body) || body.Length != 10)
+        if (!TryDecodeControl(buffer, length, TypeTcpOpen, cipher, out var body) || body.Length != TcpOpenBodyLength)
             return false;
 
         var o = 0;
+        ruleIndex = body[o++];
         var ip = new byte[4];
         Array.Copy(body, o, ip, 0, 4);
         o += 4;
@@ -536,7 +543,7 @@ public static class Frame
         return result;
     }
 
-    private static byte[] BuildDataFrame(IPAddress clientIp, ushort clientPort, ReadOnlySpan<byte> payload)
+    private static byte[] BuildDataFrame(IPAddress clientIp, ushort clientPort, byte ruleIndex, ReadOnlySpan<byte> payload)
     {
         if (clientIp.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
             throw new ArgumentException("Поддерживается только IPv4.", nameof(clientIp));
@@ -546,6 +553,7 @@ public static class Frame
 
         WriteU16(frame, ref o, Magic);
         frame[o++] = TypeData;
+        frame[o++] = ruleIndex;
 
         var ip = clientIp.GetAddressBytes();
         Array.Copy(ip, 0, frame, o, 4);
@@ -557,10 +565,11 @@ public static class Frame
         return frame;
     }
 
-    private static bool TryDecodeDataFrame(byte[] buffer, int length, out IPAddress clientIp, out ushort clientPort, out byte[] payload)
+    private static bool TryDecodeDataFrame(byte[] buffer, int length, out IPAddress clientIp, out ushort clientPort, out byte ruleIndex, out byte[] payload)
     {
         clientIp = IPAddress.Any;
         clientPort = 0;
+        ruleIndex = 0;
         payload = Array.Empty<byte>();
 
         if (buffer == null || length < InnerHeaderLength)
@@ -572,6 +581,8 @@ public static class Frame
 
         if (buffer[o++] != TypeData)
             return false;
+
+        ruleIndex = buffer[o++];
 
         var ip = new byte[4];
         Array.Copy(buffer, o, ip, 0, 4);

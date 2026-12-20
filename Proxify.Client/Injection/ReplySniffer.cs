@@ -26,7 +26,7 @@ public sealed class ReplySniffer : IDisposable
 {
     private readonly Socket _socket;
     private readonly ConcurrentDictionary<IPEndPoint, DateTime> _knownClients;
-    private readonly ushort _gamePort;
+    private readonly Dictionary<ushort, byte> _gamePortToRule;
     private readonly ITunnelTransport _tunnel;
     private readonly IPEndPoint _proxyServer;
     private readonly Func<TunnelCipher?> _cipherGetter;
@@ -36,7 +36,7 @@ public sealed class ReplySniffer : IDisposable
 
     public ReplySniffer(
         IPAddress bindIp,
-        ushort gamePort,
+        Dictionary<ushort, byte> gamePortToRule,
         ConcurrentDictionary<IPEndPoint, DateTime> knownClients,
         ITunnelTransport tunnel,
         IPEndPoint proxyServer,
@@ -45,7 +45,7 @@ public sealed class ReplySniffer : IDisposable
         CancellationToken cancellationToken)
     {
         _knownClients = knownClients;
-        _gamePort = gamePort;
+        _gamePortToRule = gamePortToRule;
         _tunnel = tunnel;
         _proxyServer = proxyServer;
         _cipherGetter = cipherGetter;
@@ -87,8 +87,9 @@ public sealed class ReplySniffer : IDisposable
 
             // Ответ игрового сервера: source port = порт игры. Источник не обязан быть
             // loopback: на Linux, когда IP клиента добавлен на lo, адрес ответа сервера
-            // (source) совпадает с этим IP, а не с 127.0.0.1.
-            if (srcPort != _gamePort)
+            // (source) совпадает с этим IP, а не с 127.0.0.1. По source-порту находим
+            // индекс правила, которому принадлежит этот ответ.
+            if (!_gamePortToRule.TryGetValue(srcPort, out var ruleIndex))
                 continue;
 
             var client = new IPEndPoint(dstIp, dstPort);
@@ -99,7 +100,7 @@ public sealed class ReplySniffer : IDisposable
             var cipher = _cipherGetter();
             if (cipher == null)
                 continue;
-            var frame = Frame.EncodeData(dstIp, dstPort, payload, cipher);
+            var frame = Frame.EncodeData(dstIp, dstPort, ruleIndex, payload, cipher);
 
             try
             {

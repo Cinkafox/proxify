@@ -73,7 +73,7 @@ public static class ClientCli
             metricsPort = parsedMetricsPort;
         }
 
-        if (metricsPort == localPort)
+        if (metricsPort != null && metricsPort == localPort)
             return new ClientOptions { ShowUsage = true, Error = $"'--metrics-port {metricsPort}' совпадает с '--local-port' — конфликт." };
 
         var keyPath = cli.Get("key");

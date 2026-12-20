@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading.Channels;
+using Proxify.Common.Config;
 using Proxify.Common.Crypto;
 using Proxify.Common.Metrics;
 using Proxify.Common.Protocol;
@@ -46,8 +47,7 @@ public sealed class ServerTcpStatus
 /// </summary>
 public sealed class TcpRelay : IDisposable
 {
-    private readonly IPAddress _gameIp;
-    private readonly ushort _gamePort;
+    private readonly Dictionary<byte, PortRule> _rulesByIndex;
     private readonly ITunnelTransport _tunnel;
     private readonly IPEndPoint _proxyServer;
     private readonly Func<TunnelCipher?> _cipherGetter;
@@ -57,16 +57,14 @@ public sealed class TcpRelay : IDisposable
     private int _disabledWarned;
 
     public TcpRelay(
-        IPAddress gameIp,
-        ushort gamePort,
+        IReadOnlyList<PortRule> tcpRules,
         ITunnelTransport tunnel,
         IPEndPoint proxyServer,
         Func<TunnelCipher?> cipherGetter,
         TunnelMetricsHandle metrics,
         ServerTcpStatus serverTcp)
     {
-        _gameIp = gameIp;
-        _gamePort = gamePort;
+        _rulesByIndex = tcpRules.ToDictionary(static r => r.Index);
         _tunnel = tunnel;
         _proxyServer = proxyServer;
         _cipherGetter = cipherGetter;
@@ -109,14 +107,21 @@ public sealed class TcpRelay : IDisposable
     private void HandleOpen(byte[] buffer, int length)
     {
         var cipher = _cipherGetter();
-        if (cipher == null || !Frame.TryDecodeTcpOpen(buffer, length, cipher, out _, out _, out var connId))
+        if (cipher == null || !Frame.TryDecodeTcpOpen(buffer, length, cipher, out var ruleIndex, out _, out _, out var connId))
         {
             _metrics.CountBadFrame();
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [!] Не удалось разобрать TcpOpen.");
             return;
         }
 
-        var session = new TcpSession(connId, _gameIp, _gamePort, _tunnel, _proxyServer, _cipherGetter, _metrics, this);
+        if (!_rulesByIndex.TryGetValue(ruleIndex, out var rule))
+        {
+            _metrics.CountBadFrame();
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [!] TcpOpen с неизвестным индексом правила {ruleIndex}.");
+            return;
+        }
+
+        var session = new TcpSession(connId, rule.GameIp, rule.GamePort, _tunnel, _proxyServer, _cipherGetter, _metrics, this);
         if (_sessions.TryAdd(connId, session))
         {
             _ = Task.Run(session.RunAsync);

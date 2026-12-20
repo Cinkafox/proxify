@@ -1,11 +1,15 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Threading.Channels;
+using Proxify.Client.Injection;
 using Proxify.Client.Tcp;
 using Proxify.Common.Config;
 using Proxify.Common.Crypto;
 using Proxify.Common.Metrics;
+using Proxify.Common.Networking;
 using Proxify.Common.Protocol;
 using Proxify.Common.Sessions;
 using Proxify.Common.Transport;
@@ -16,18 +20,18 @@ namespace Proxify.Client.Sessions;
 /// Прокси-клиент (машина B).
 ///
 /// Клиент знает только адрес прокси-сервера и свой закрытый ключ (PEM, PKCS#8).
-/// Параметры туннеля (игровой сервер, флаги capture/aliases/tcp) приходят от
-/// сервера в кадре AuthAck — поэтому конкретный протокол (UDP или TCP) изначально
-/// неизвестен и сессия создаётся фабрикой <see cref="CreateAsync"/>: сначала
-/// выполняется прямое рукопожатие, затем возвращается <see cref="UdpProxySession"/>
-/// или <see cref="TcpProxySession"/>. Сессионный ключ выводится из ECDH при
+/// Параметры туннеля (список правил: игровой сервер, флаги capture/aliases/tcp)
+/// приходят от сервера в кадре AuthAck. Один клиент может обслуживать несколько
+/// правил сразу — UDP (с подменой IP через <see cref="RawInjector"/>) и TCP
+/// (через <see cref="TcpRelay"/>). Сессионный ключ выводится из ECDH при
 /// рукопожатии и обновляется при повторной авторизации (если сервер долго молчит).
 ///
-/// Общее для обеих реализаций: приём кадров, сердцебиение (PING/PONG) и повторная
-/// авторизация собраны здесь; протокольные части делегируются абстрактным хук-методам.
-/// Ещё более общее с серверной сессией лежит в <see cref="SharedProxySession"/>.
+/// Общее для всех правил: приём кадров, сердцебиение (PING/PONG) и повторная
+/// авторизация собраны здесь; протокольные части — в <see cref="CreateComponents"/>
+/// и <see cref="HandleProtocolFrameAsync"/>. Ещё более общее с серверной сессией
+/// лежит в <see cref="SharedProxySession"/>.
 /// </summary>
-public abstract class ProxySession : SharedProxySession
+public sealed class ProxySession : SharedProxySession
 {
     private static readonly TimeSpan AuthAttemptTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan ReauthTimeout = TimeSpan.FromSeconds(30);
@@ -45,32 +49,34 @@ public abstract class ProxySession : SharedProxySession
 
     private readonly TunnelMetrics _processMetrics;
 
+    private LoopbackAliasManager? _aliases;
+    private RawInjector?[] _injectors = Array.Empty<RawInjector?>();
+    private ReplySniffer? _sniffer;
+    private Task? _snifferTask;
+    private TcpRelay? _tcpRelay;
+
     public IPEndPoint ProxyServer { get; }
     public override TunnelCipher? Cipher { get; protected set; }
     public override ClientConfig? Config { get; protected set; }
 
-    /// <summary>
-    /// Реестр метрик процесса: его отдаёт наружу экспортёр (--metrics-port).
-    /// </summary>
+    /// <summary>Реестр метрик процесса: его отдаёт наружу экспортёр (--metrics-port).</summary>
     public TunnelMetrics ProcessMetrics => _processMetrics;
 
-    /// <summary>
-    /// Число игроков (UDP-правило) или активных соединений с игровым сервером
-    /// (TCP-правило) — источник гаужа <c>proxify_tunnel_players</c>.
-    /// </summary>
-    public abstract int PlayersCount { get; }
+    /// <summary>Клиенты игры (IP:порт), от которых проксируются UDP-пакеты.</summary>
+    public ConcurrentDictionary<IPEndPoint, DateTime> KnownClients { get; } = new();
 
-    /// <summary>
-    /// Признак включённого TCP-проксирования на прокси-сервере.
-    /// Заполняется из AuthAck/PONG и обновляется при повторной авторизации.
-    /// </summary>
+    /// <summary>Активные IP игроков (для loopback-алиасов и очистки по таймауту).</summary>
+    public ConcurrentDictionary<IPAddress, DateTime> ActiveIps { get; } = new();
+
+    /// <summary>Число игроков (UDP) и активных соединений с игровым сервером (TCP).</summary>
+    public int PlayersCount => KnownClients.Count + (_tcpRelay?.ActiveConnectionCount ?? 0);
+
+    /// <summary>Признак включённого TCP-проксирования на прокси-сервере (из AuthAck/PONG).</summary>
     public ServerTcpStatus ServerTcp { get; } = new();
-
-    protected ECDsa IdentityKey => _identityKey;
 
     /// <param name="tunnel">Локальный UDP-сокет туннеля (владеется этой сессией).</param>
     /// <param name="work">Очередь фоновой обработки исходящих пакетов/кадров.</param>
-    protected ProxySession(
+    internal ProxySession(
         IPEndPoint proxyServer,
         ECDsa identityKey,
         ITunnelTransport tunnel,
@@ -86,7 +92,7 @@ public abstract class ProxySession : SharedProxySession
         _processMetrics = processMetrics;
         Cipher = cipher;
         Config = config;
-        ServerTcp.Set(config.Protocol == TunnelProtocol.Tcp);
+        ServerTcp.Set(config.HasTcp);
         // Сессия создаётся только после успешного Auth, поэтому она авторизована.
         Metrics.SetAuthorized(true);
         _processMetrics.AddRefreshCallback(RefreshMetrics);
@@ -106,8 +112,7 @@ public abstract class ProxySession : SharedProxySession
 
     /// <summary>
     /// Точка входа клиента: выполняет рукопожатие Auth/AuthAck напрямую (без
-    /// запущенного цикла приёма), затем создаёт и возвращает сессию нужного
-    /// протокола (UDP или TCP — из конфига сервера в AuthAck). При неудаче
+    /// запущенного цикла приёма), затем создаёт и возвращает сессию. При неудаче
     /// печатает подсказки, освобождает ресурсы и возвращает null.
     /// Владелец вызывает у результата <see cref="RunAsync"/> и <see cref="Dispose"/>.
     /// </summary>
@@ -184,14 +189,10 @@ public abstract class ProxySession : SharedProxySession
                         Console.WriteLine($"[auth] OK: авторизация за {sw.ElapsedMilliseconds} мс.");
 
                         tunnel.SetReceiveTimeout(0);
-                        Console.WriteLine($"[auth] Получена конфигурация от сервера: игра {config!.GameIp}:{config.GamePort}, " +
-                                          $"capture={(config.CaptureReplies ? "вкл" : "выкл")}, aliases={(config.LoopbackAliases ? "вкл" : "выкл")}, " +
-                                          $"protocol={config.Protocol}.");
+                        PrintConfig(config!);
 
-                        var sessionMetrics = metrics.ForClient($"{config!.GameIp}:{config.GamePort}");
-                        return config.Protocol == TunnelProtocol.Tcp
-                            ? new TcpProxySession(proxyServer, identityKey, tunnel, sessionMetrics, work, cipher!, config, metrics)
-                            : new UdpProxySession(proxyServer, identityKey, tunnel, sessionMetrics, work, cipher!, config, metrics)!;
+                        var sessionMetrics = metrics.ForClient(config!.Name ?? "(клиент)");
+                        return new ProxySession(proxyServer, identityKey, tunnel, sessionMetrics, work, cipher!, config, metrics);
                     }
 
                     authMetrics.CountBadFrame();
@@ -229,6 +230,11 @@ public abstract class ProxySession : SharedProxySession
             cts.Cancel();
         };
 
+        // Компоненты создаются до сборки списка фоновых задач, чтобы задача сниффера
+        // (если она есть) попала в Task.WhenAll и её завершение было дождано.
+        PrintBanner();
+        CreateComponents(cts.Token);
+
         // Циклы запускаются сразу: приём обрабатывает AuthAck повторной авторизации,
         // а сердцебиение начинает слать PING только после появления сессионного ключа.
         var tasks = new List<Task>
@@ -237,9 +243,6 @@ public abstract class ProxySession : SharedProxySession
             Task.Run(() => HeartbeatLoop(cts.Token)),
         };
         tasks.AddRange(CreateProtocolTasks(cts.Token));
-
-        PrintBanner();
-        CreateComponents(cts.Token);
 
         Console.WriteLine("Ожидание кадров от прокси-сервера...");
         Console.WriteLine("Нажмите Ctrl+C для остановки.");
@@ -262,27 +265,140 @@ public abstract class ProxySession : SharedProxySession
         }
     }
 
-    /// <summary>Создаёт компоненты протокола (инжектор/алиасы/сниффер или TCP-релей).</summary>
-    protected abstract void CreateComponents(CancellationToken ct);
+    /// <summary>Создаёт компоненты протокола: инжекторы/алиасы/сниффер (UDP) и релей (TCP).</summary>
+    private void CreateComponents(CancellationToken ct)
+    {
+        var config = Config!;
+        _injectors = new RawInjector?[config.Rules.Count];
 
-    /// <summary>Дополнительные фоновые циклы протокола (например, очистка словарей).</summary>
-    protected abstract IEnumerable<Task> CreateProtocolTasks(CancellationToken ct);
+        var anyUdpAliases = false;
+        var udpPortToRule = new Dictionary<ushort, byte>();
+
+        foreach (var rule in config.Rules)
+        {
+            if (rule.IsTcp)
+                continue;
+
+            _injectors[rule.Index] = new RawInjector(rule.GameIp, rule.GamePort);
+            anyUdpAliases |= rule.LoopbackAliases;
+            if (rule.CaptureReplies)
+                udpPortToRule[rule.GamePort] = rule.Index;
+        }
+
+        _aliases = new LoopbackAliasManager(anyUdpAliases);
+
+        if (udpPortToRule.Count > 0)
+        {
+            _sniffer = new ReplySniffer(IPAddress.Loopback, udpPortToRule, KnownClients, Tunnel, ProxyServer, () => Cipher, Metrics, ct);
+            _snifferTask = Task.Run(_sniffer.Run);
+        }
+
+        var tcpRules = config.Rules.Where(static r => r.IsTcp).ToList();
+        if (tcpRules.Count > 0)
+            _tcpRelay = new TcpRelay(tcpRules, Tunnel, ProxyServer, () => Cipher, Metrics, ServerTcp);
+    }
+
+    private IEnumerable<Task> CreateProtocolTasks(CancellationToken ct)
+    {
+        var tasks = new List<Task> { Task.Run(() => CleanupLoop(ct)) };
+        if (_snifferTask != null)
+            tasks.Add(_snifferTask);
+        return tasks;
+    }
 
     /// <summary>Обработка протокольного кадра туннеля (данные UDP или TCP-кадры).</summary>
-    protected abstract Task HandleProtocolFrameAsync(byte? frameType, byte[] data, int length);
+    private async Task HandleProtocolFrameAsync(byte? frameType, byte[] data, int length)
+    {
+        if (frameType == Frame.TypeData)
+        {
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [!] Получен незашифрованный кадр, но шифрование включено. Проверьте конфиг у прокси-сервера.");
+            Metrics.CountBadFrame();
+            return;
+        }
 
-    /// <summary>Освобождение компонентов протокола (идемпотентно).</summary>
-    protected abstract void DisposeComponents();
+        if (frameType == Frame.TypeDataEncrypted)
+        {
+            var cipher = Cipher;
+            if (cipher == null)
+                return;
 
-    /// <summary>Строки баннера, зависящие от протокола правила.</summary>
-    protected abstract void PrintProtocolBanner(ClientConfig config);
+            if (!Frame.TryDecodeData(data, length, cipher, out var clientIp, out var clientPort, out var ruleIndex, out var payload))
+            {
+                Metrics.CountBadFrame();
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [!] Не удалось разобрать кадр ({length} байт).");
+                return;
+            }
+
+            Metrics.CountPacketsIn(payload.Length);
+
+            var injector = GetInjector(ruleIndex);
+            if (injector == null)
+            {
+                Metrics.CountBadFrame();
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [!] Кадр данных с неизвестным индексом правила {ruleIndex}.");
+                return;
+            }
+
+            // Инжекция и обновление словарей выполняются воркером параллельно,
+            // чтобы цикл приёма не ждал отправки «сырых» пакетов.
+            try
+            {
+                await Work.EnqueueAsync(() =>
+                {
+                    _aliases?.Add(clientIp);
+                    KnownClients[new IPEndPoint(clientIp, clientPort)] = DateTime.UtcNow;
+                    ActiveIps[clientIp] = DateTime.UtcNow;
+
+                    injector.Inject(clientIp, clientPort, payload);
+                    Metrics.CountInjected();
+                    return Task.CompletedTask;
+                });
+            }
+            catch (ChannelClosedException)
+            {
+                // сессия завершается
+            }
+            return;
+        }
+
+        if (frameType is Frame.TypeTcpOpen or Frame.TypeTcpData or Frame.TypeTcpClose or Frame.TypeTcpAck)
+        {
+            _tcpRelay?.OnFrame(data, length);
+            return;
+        }
+
+        Metrics.CountBadFrame();
+        Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [!] Получен посторонний кадр.");
+    }
+
+    private RawInjector? GetInjector(byte ruleIndex)
+        => ruleIndex < _injectors.Length ? _injectors[ruleIndex] : null;
+
+    private void DisposeComponents()
+    {
+        _sniffer?.Dispose();
+        _sniffer = null;
+        _snifferTask = null;
+
+        _tcpRelay?.Dispose();
+        _tcpRelay = null;
+
+        foreach (var injector in _injectors)
+            injector?.Dispose();
+        _injectors = Array.Empty<RawInjector?>();
+
+        _aliases?.Dispose();
+        _aliases = null;
+    }
 
     private void PrintBanner()
     {
         var config = Config!;
         Console.WriteLine("=== Прокси-клиент (RealIP) ===");
         Console.WriteLine($"Прокси-сервер (машина A) : {ProxyServer}");
-        PrintProtocolBanner(config);
+        Console.WriteLine($"Правил проксирования      : {config.Rules.Count}");
+        foreach (var rule in config.Rules)
+            Console.WriteLine("  " + FormatRule(rule));
         Console.WriteLine("Шифрование туннеля        : ECDSA P-256 + ECDH P-256 + AES-256-GCM (сессионный ключ)");
         Console.WriteLine($"Метрики Prometheus         : {(_processMetrics.Enabled ? $"вкл — {_processMetrics.ExpositionUrl}" : "выкл (задайте --metrics-port, чтобы включить)")}");
         Console.WriteLine();
@@ -397,7 +513,7 @@ public abstract class ProxySession : SharedProxySession
         Cipher = cipher;
         Config = config;
         Metrics.SetAuthorized(true);
-        ServerTcp.Set(config!.Protocol == TunnelProtocol.Tcp);
+        ServerTcp.Set(config!.HasTcp);
         Interlocked.Exchange(ref _lastPongTicks, DateTime.UtcNow.Ticks);
 
         lock (_authLock)
@@ -409,9 +525,25 @@ public abstract class ProxySession : SharedProxySession
         }
 
         tcs.TrySetResult(true);
-        Console.WriteLine($"[auth] Получена конфигурация от сервера: игра {config.GameIp}:{config.GamePort}, " +
-                          $"capture={(config.CaptureReplies ? "вкл" : "выкл")}, aliases={(config.LoopbackAliases ? "вкл" : "выкл")}, " +
-                          $"protocol={config.Protocol}.");
+        PrintConfig(config);
+    }
+
+    private static void PrintConfig(ClientConfig config)
+    {
+        Console.WriteLine($"[auth] Получена конфигурация от сервера: правил {config.Rules.Count}.");
+        foreach (var rule in config.Rules)
+        {
+            Console.WriteLine($"[auth]   {FormatRule(rule)}.");
+        }
+    }
+
+    private static string FormatRule(PortRule rule)
+    {
+        var proto = rule.IsTcp ? "TCP" : "UDP";
+        var baseText = $"{proto}: публичный {rule.PublicPort} -> игра {rule.GameIp}:{rule.GamePort}";
+        if (rule.IsTcp)
+            return baseText;
+        return baseText + $", capture={(rule.CaptureReplies ? "вкл" : "выкл")}, aliases={(rule.LoopbackAliases ? "вкл" : "выкл")}";
     }
 
     private async Task ReceiveLoop(CancellationToken ct)
@@ -525,6 +657,35 @@ public abstract class ProxySession : SharedProxySession
             catch (OperationCanceledException)
             {
                 break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Периодическая очистка словарей игроков и loopback-алиасов по таймауту,
+    /// чтобы NAT-записи не копились вечно.
+    /// </summary>
+    private void CleanupLoop(CancellationToken ct)
+    {
+        var idleTimeout = TimeSpan.FromMinutes(10);
+
+        while (!ct.IsCancellationRequested)
+        {
+            if (ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(60)))
+                break;
+
+            var now = DateTime.UtcNow;
+
+            foreach (var entry in KnownClients)
+            {
+                if (now - entry.Value > idleTimeout)
+                    KnownClients.TryRemove(entry.Key, out _);
+            }
+
+            foreach (var entry in ActiveIps)
+            {
+                if (now - entry.Value > idleTimeout && ActiveIps.TryRemove(entry.Key, out _))
+                    _aliases?.Remove(entry.Key);
             }
         }
     }

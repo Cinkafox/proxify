@@ -44,10 +44,7 @@ public sealed class ProxyServer : IDisposable
         foreach (var config in configs)
         {
             var session = new ClientSession(config);
-            if (config.Protocol == TunnelProtocol.Tcp)
-                Sessions.Add(new TcpProxySession(session, Tunnel, TunnelWork, metrics.ForClient(session.DisplayName)));
-            else
-                Sessions.Add(new UdpProxySession(session, Tunnel, TunnelWork, metrics.ForClient(session.DisplayName)));
+            Sessions.Add(new ProxySession(session, Tunnel, TunnelWork, metrics.ForClient(session.DisplayName)));
         }
 
         metrics.AddRefreshCallback(RefreshMetrics);
@@ -81,11 +78,14 @@ public sealed class ProxyServer : IDisposable
         foreach (var session in Sessions)
         {
             var client = session.Client;
-            var protocol = client.Config.Protocol == TunnelProtocol.Tcp
-                ? $"TCP (порт {client.Config.Port} -> игра {client.Config.GameIp}:{client.Config.GamePort})"
-                : $"UDP (порт {client.Config.Port} -> игра {client.Config.GameIp}:{client.Config.GamePort})";
             Console.WriteLine($"  Клиент '{client.DisplayName}':");
-            Console.WriteLine($"    правило: {protocol}");
+            foreach (var rule in client.Config.Rules)
+            {
+                var protocol = rule.IsTcp
+                    ? $"TCP (порт {rule.PublicPort} -> игра {rule.GameIp}:{rule.GamePort})"
+                    : $"UDP (порт {rule.PublicPort} -> игра {rule.GameIp}:{rule.GamePort})";
+                Console.WriteLine($"    правило: {protocol}");
+            }
             Console.WriteLine($"    публичный ключ: {DescribeKey(client.Config.PublicKeyPem)}");
             Console.WriteLine($"    статус        : {(client.Cipher == null ? "ждёт авторизации" : "сессия активна")}");
         }

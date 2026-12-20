@@ -57,15 +57,13 @@ public static class ServerCli
 
         foreach (var client in clients)
         {
-            if (tunnelPort == client.Port)
+            var name = string.IsNullOrWhiteSpace(client.Name) ? "(без имени)" : client.Name;
+            foreach (var rule in client.Rules)
             {
-                var name = string.IsNullOrWhiteSpace(client.Name) ? "(без имени)" : client.Name;
-                return new ServerOptions { Error = $"'--tunnel-port {tunnelPort}' совпадает с портом клиента '{name}' — конфликт." };
-            }
-            if (metricsPort == client.Port)
-            {
-                var name = string.IsNullOrWhiteSpace(client.Name) ? "(без имени)" : client.Name;
-                return new ServerOptions { Error = $"'--metrics-port {metricsPort}' совпадает с портом клиента '{name}' — конфликт." };
+                if (tunnelPort == rule.PublicPort)
+                    return new ServerOptions { Error = $"'--tunnel-port {tunnelPort}' совпадает с портом клиента '{name}' — конфликт." };
+                if (metricsPort == rule.PublicPort)
+                    return new ServerOptions { Error = $"'--metrics-port {metricsPort}' совпадает с портом клиента '{name}' — конфликт." };
             }
         }
 

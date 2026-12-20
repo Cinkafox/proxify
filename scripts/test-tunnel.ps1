@@ -182,11 +182,11 @@ function Derive-SessionKey {
 }
 
 function Build-EncryptedDataFrame {
-    param([string]$ClientIp, [int]$ClientPort, [byte[]]$Payload, [byte[]]$Key)
+    param([string]$ClientIp, [int]$ClientPort, [byte[]]$Payload, [byte[]]$Key, [int]$RuleIndex = 0)
     $ipParts = $ClientIp.Split(".") | ForEach-Object { [int]$_ }
     if ($ipParts.Count -ne 4) { throw "Неверный IP: $ClientIp" }
     $inner = Concat-Bytes @(
-        [byte[]]@(0xC0, 0xDE, 0x01),
+        [byte[]]@(0xC0, 0xDE, 0x01, [byte]$RuleIndex),
         [byte[]]@($ipParts[0], $ipParts[1], $ipParts[2], $ipParts[3]),
         (Write-U16BE $ClientPort),
         (Write-U16BE $Payload.Length),
@@ -204,16 +204,18 @@ function Decode-DataFrame {
     [Array]::Copy($Frame, 3, $blob, 0, $blob.Length)
     $inner = Unwrap-Data -Key $Key -Blob $blob
 
-    if ($inner.Length -lt 11 -or $inner[0] -ne 0xC0 -or $inner[1] -ne 0xDE -or $inner[2] -ne 0x01) {
+    if ($inner.Length -lt 12 -or $inner[0] -ne 0xC0 -or $inner[1] -ne 0xDE -or $inner[2] -ne 0x01) {
         throw "Внутренний кадр данных неверного формата"
     }
-    $ip = "$($inner[3]).$($inner[4]).$($inner[5]).$($inner[6])"
-    $port = Read-U16BE -Bytes $inner -Offset 7
-    $len = Read-U16BE -Bytes $inner -Offset 9
-    if ($len -gt ($inner.Length - 11)) { throw "Длина полезной нагрузки превышает размер кадра" }
+    $ruleIndex = [int]$inner[3]
+    $ip = "$($inner[4]).$($inner[5]).$($inner[6]).$($inner[7])"
+    $port = Read-U16BE -Bytes $inner -Offset 8
+    $len = Read-U16BE -Bytes $inner -Offset 10
+    if ($len -gt ($inner.Length - 12)) { throw "Длина полезной нагрузки превышает размер кадра" }
     $payload = New-Object byte[] $len
-    [Array]::Copy($inner, 11, $payload, 0, $len)
+    [Array]::Copy($inner, 12, $payload, 0, $len)
     return , [pscustomobject]@{
+        RuleIndex   = $ruleIndex
         ClientIp    = $ip
         ClientPort  = $port
         Payload     = $payload
@@ -417,14 +419,30 @@ function Open-Session {
     $sessionKey = Derive-SessionKey -Ecdh $ecdh -sX $sX -sY $sY
 
     $proof = Unwrap-Data -Key $sessionKey -Blob $wrappedProof
-    if ($proof.Length -ne 23) { throw "Неверная длина proof: $($proof.Length)" }
+    if ($proof.Length -lt 17) { throw "Неверная длина proof: $($proof.Length)" }
     for ($i = 0; $i -lt 16; $i++) {
         if ($proof[$i] -ne $nonce[$i]) { throw "echo nonce не совпадает" }
     }
-    $flags = $proof[16]
-    $gameIp = "$($proof[17]).$($proof[18]).$($proof[19]).$($proof[20])"
-    $gamePort = Read-U16BE -Bytes $proof -Offset 21
-    Write-Host "[$Tag 1] AuthAck: конфиг получен и расшифрован (игра $gameIp`:$gamePort, флаги 0x$('{0:X2}' -f $flags))"
+    $ruleCount = [int]$proof[16]
+    if ($proof.Length -ne (17 + $ruleCount * 9)) { throw "Неверная длина proof: $($proof.Length), правил $ruleCount" }
+    if ($ruleCount -lt 1) { throw "Конфиг не содержит ни одного правила" }
+
+    # Разбор записей правил: [1]флаги [4]ip [2]gamePort [2]publicPort (по 9 байт).
+    $rules = @()
+    for ($r = 0; $r -lt $ruleCount; $r++) {
+        $o = 17 + $r * 9
+        $rFlags = $proof[$o]
+        $rIp = "$($proof[$o+1]).$($proof[$o+2]).$($proof[$o+3]).$($proof[$o+4])"
+        $rGamePort = Read-U16BE -Bytes $proof -Offset ($o+5)
+        $rPublicPort = Read-U16BE -Bytes $proof -Offset ($o+7)
+        $rules += [pscustomobject]@{ Flags = $rFlags; GameIp = $rIp; GamePort = $rGamePort; PublicPort = $rPublicPort; IsTcp = (($rFlags -band 0x04) -ne 0) }
+    }
+
+    $first = $rules[0]
+    $gameIp = $first.GameIp
+    $gamePort = $first.GamePort
+    $flags = $first.Flags
+    Write-Host "[$Tag 1] AuthAck: конфиг получен и расшифрован (правил $ruleCount; первое — игра $gameIp`:$gamePort, флаги 0x$('{0:X2}' -f $flags))"
     if ($gamePort -ne $GamePort) { throw "Игровой порт из конфига не совпадает: $gamePort" }
 
     # PING / PONG — маркер случайной длины, как в клиенте.
@@ -450,6 +468,113 @@ function Open-Session {
         GameIp      = $gameIp
         GamePort    = $gamePort
         TcpFlag     = $tcpFlag
+        RuleCount   = $ruleCount
+        Rules       = $rules
+    }
+}
+
+function Test-MultiPort {
+    param(
+        [System.Security.Cryptography.ECDsa]$IdentityKey,
+        [int]$BaseTunnelPort
+    )
+    Write-Host "[MULTI 0] Несколько портов у одного клиента (поле ports)..."
+
+    $dir = Join-Path $env:TEMP ("proxify-multi-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $publicPem = $IdentityKey.ExportSubjectPublicKeyInfoPem()
+    Set-Content -LiteralPath (Join-Path $dir "client-public.pem") -Value $publicPem -NoNewline
+
+    $u1Public = 37015; $u1Game = 37777
+    $u2Public = 37016; $u2Game = 37778
+    $tPublic  = 37555; $tGame  = 37779
+
+    $yaml = @"
+game:
+  publicKey: client-public.pem
+  gameIp: 127.0.0.1
+  capture: true
+  aliases: false
+  ports: "$u1Public:$u1Game, $u2Public:$u2Game, $tPublic:$tGame tcp"
+"@
+    $cfg = Join-Path $dir "server.yml"
+    Set-Content -LiteralPath $cfg -Value $yaml
+
+    $mpTunnel = $BaseTunnelPort + 1
+    $proc = Start-Process dotnet -ArgumentList @($serverDll, "--config", $cfg, "--tunnel-port", "$mpTunnel") `
+        -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $dir "srv.out") -RedirectStandardError (Join-Path $dir "srv.err")
+    Start-Sleep -Milliseconds 1500
+
+    $tun = New-TestUdp
+    $ecdh = $null
+    try {
+        $nonce = New-Object byte[] 16
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($nonce) } finally { $rng.Dispose() }
+        $ecdh = [System.Security.Cryptography.ECDiffieHellman]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+        $auth = Build-AuthFrame -Key $IdentityKey -Ecdh $ecdh -Nonce $nonce
+        [void]$tun.Send($auth, $auth.Length, "127.0.0.1", $mpTunnel)
+
+        $ack = Receive-TunnelFrame -Socket $tun -TimeoutMs 3000 -What "multi AuthAck"
+        if ($ack[2] -ne 0x09) { throw "Ожидался кадр AuthAck" }
+        $sX = New-Object byte[] 32
+        $sY = New-Object byte[] 32
+        [Array]::Copy($ack, 3, $sX, 0, 32)
+        [Array]::Copy($ack, 35, $sY, 0, 32)
+        $wrappedProof = New-Object byte[] ($ack.Length - 67)
+        [Array]::Copy($ack, 67, $wrappedProof, 0, $wrappedProof.Length)
+        $sessionKey = Derive-SessionKey -Ecdh $ecdh -sX $sX -sY $sY
+        $proof = Unwrap-Data -Key $sessionKey -Blob $wrappedProof
+
+        if ($proof.Length -lt 17) { throw "Неверная длина proof" }
+        for ($i = 0; $i -lt 16; $i++) { if ($proof[$i] -ne $nonce[$i]) { throw "echo nonce не совпадает" } }
+        $ruleCount = [int]$proof[16]
+        if ($ruleCount -ne 3) { throw "Ожидалось 3 правила, получено $ruleCount" }
+        Write-Host "[MULTI 1] AuthAck: правил $ruleCount (два UDP + один TCP)."
+
+        # UDP-правило 1 (индекс 0)
+        $p1 = New-TestUdp
+        $p1.Connect("127.0.0.1", $u1Public)
+        $m1 = [Text.Encoding]::UTF8.GetBytes("ONE")
+        [void]$p1.Send($m1, $m1.Length)
+        $fr1 = Receive-TunnelFrame -Socket $tun -TimeoutMs 3000 -What "multi UDP1"
+        $f1 = Decode-DataFrame -Frame $fr1 -Key $sessionKey
+        if ($f1.RuleIndex -ne 0 -or $f1.PayloadText -ne "ONE") { throw "UDP-правило 1: неверный индекс/данные (rule=$($f1.RuleIndex))" }
+        Write-Host "[MULTI 2] UDP-порт $u1Public -> кадр с индексом правила 0."
+        $p1.Close()
+
+        # UDP-правило 2 (индекс 1)
+        $p2 = New-TestUdp
+        $p2.Connect("127.0.0.1", $u2Public)
+        $m2 = [Text.Encoding]::UTF8.GetBytes("TWO")
+        [void]$p2.Send($m2, $m2.Length)
+        $fr2 = Receive-TunnelFrame -Socket $tun -TimeoutMs 3000 -What "multi UDP2"
+        $f2 = Decode-DataFrame -Frame $fr2 -Key $sessionKey
+        if ($f2.RuleIndex -ne 1 -or $f2.PayloadText -ne "TWO") { throw "UDP-правило 2: неверный индекс/данные (rule=$($f2.RuleIndex))" }
+        Write-Host "[MULTI 3] UDP-порт $u2Public -> кадр с индексом правила 1."
+        $p2.Close()
+
+        # TCP-правило (индекс 2)
+        $tc = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $tPublic)
+        $openFrame = Receive-TunnelFrame -Socket $tun -TimeoutMs 3000 -What "multi TcpOpen"
+        $openBody = Decode-EncryptedBody -Frame $openFrame -Key $sessionKey -ExpectedType 5
+        if ($openBody.Length -ne 11) { throw "Неверный формат TcpOpen" }
+        if ($openBody[0] -ne 2) { throw "TCP-правило: неверный индекс ($($openBody[0]))" }
+        $tc.Close()
+        Write-Host "[MULTI 4] TCP-порт $tPublic -> TcpOpen с индексом правила 2."
+        Write-Host "    OK: несколько портов (UDP+UDP+TCP) у одного клиента работают."
+
+        $tun.Close()
+        $ecdh.Dispose()
+    }
+    catch {
+        $tun.Close()
+        if ($ecdh) { $ecdh.Dispose() }
+        throw
+    }
+    finally {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -556,9 +681,10 @@ try {
 
         $openFrame = Receive-TunnelFrame -Socket $tunnel -TimeoutMs 3000 -What "TcpOpen"
         $openBody = Decode-EncryptedBody -Frame $openFrame -Key $sessionKey -ExpectedType 5
-        if ($openBody.Length -ne 10) { throw "Неверный формат TcpOpen" }
-        $connId = Read-U32BE -Bytes $openBody -Offset 6
-        Write-Host "[TCP 2] Сервер уведомил прокси-клиента о TCP-соединении (connId=$connId)"
+        if ($openBody.Length -ne 11) { throw "Неверный формат TcpOpen" }
+        $openRuleIndex = $openBody[0]
+        $connId = Read-U32BE -Bytes $openBody -Offset 7
+        Write-Host "[TCP 2] Сервер уведомил прокси-клиента о TCP-соединении (connId=$connId, правило=$openRuleIndex)"
 
         $pingTcp = [Text.Encoding]::UTF8.GetBytes("PING-TCP")
         $tcpStream.Write($pingTcp, 0, $pingTcp.Length)
@@ -640,8 +766,11 @@ try {
         Write-Host "[TCP 8] Сервер уведомил о закрытии соединения (connId=$connId)."
     }
 
+    # --- 6. Несколько портов у одного клиента (поле ports) ---
+    Test-MultiPort -IdentityKey $identity -BaseTunnelPort $TunnelPort
+
     Write-Host ""
-    Write-Host "ИТОГ: туннель работает (Auth, PING/PONG, UDP и TCP как отдельные правила с отдельными клиентами)."
+    Write-Host "ИТОГ: туннель работает (Auth, PING/PONG, UDP и TCP как отдельные правила, а также несколько портов у одного клиента)."
 }
 catch {
     Write-Host ""
