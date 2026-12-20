@@ -55,27 +55,6 @@ public sealed class ClientConfig
     public TunnelProtocol Protocol { get; set; } = TunnelProtocol.Udp;
 
     /// <summary>
-    /// Прежнее булево представление маскировки: true означает любой включённый
-    /// режим. Оставлено для совместимости с прежним кодом; задавать следует
-    /// <see cref="ObfuscationMode"/> — это единственный источник истины, чтобы
-    /// значения не могли разойтись.
-    /// </summary>
-    public bool WireObfuscation => ObfuscationEnabled;
-
-    /// <summary>
-    /// Режим внешней маскировки туннеля. Значение <c>obfuscation: true</c> в
-    /// конфиге и <c>--wire-obfuscation on</c> в клиенте по-прежнему значат
-    /// <see cref="WireObfuscationMode.Random"/> — это режим шифрования датаграмм
-    /// целиком. Значение <c>quic</c> включает сборку настоящих пакетов QUIC v1.
-    /// По туннелю режим не передаётся: стороны настраиваются одинаково и совпадение
-    /// проверяется тем, что датаграмма просто не читается.
-    /// </summary>
-    public WireObfuscationMode ObfuscationMode { get; set; } = WireObfuscationMode.Off;
-
-    /// <summary>Включена ли маскировка туннеля в каком-либо режиме.</summary>
-    public bool ObfuscationEnabled => ObfuscationMode != WireObfuscationMode.Off;
-
-    /// <summary>
     /// Шифрует «доказательство» для AuthAck сессионным ключом.
     /// Открытый текст: [16] nonce клиента [1] флаги [4] gameIp [2] gamePort.
     /// Для TCP-клиента (флаг 0x04) gameIp/gamePort — адрес TCP-игрового сервера.

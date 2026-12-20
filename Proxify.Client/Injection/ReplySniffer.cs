@@ -6,6 +6,7 @@ using Proxify.Common.Metrics;
 using Proxify.Common.Networking;
 using Proxify.Common.Protocol;
 using Proxify.Common.Sessions;
+using Proxify.Common.Transport;
 
 namespace Proxify.Client.Injection;
 
@@ -26,10 +27,9 @@ public sealed class ReplySniffer : IDisposable
     private readonly Socket _socket;
     private readonly ConcurrentDictionary<IPEndPoint, DateTime> _knownClients;
     private readonly ushort _gamePort;
-    private readonly UdpClient _tunnel;
+    private readonly ITunnelTransport _tunnel;
     private readonly IPEndPoint _proxyServer;
     private readonly Func<TunnelCipher?> _cipherGetter;
-    private readonly WireObfuscator? _wire;
     private readonly TunnelMetricsHandle _metrics;
     private readonly CancellationToken _cancellationToken;
     private readonly byte[] _buffer = new byte[65535];
@@ -38,12 +38,11 @@ public sealed class ReplySniffer : IDisposable
         IPAddress bindIp,
         ushort gamePort,
         ConcurrentDictionary<IPEndPoint, DateTime> knownClients,
-        UdpClient tunnel,
+        ITunnelTransport tunnel,
         IPEndPoint proxyServer,
         Func<TunnelCipher?> cipherGetter,
         TunnelMetricsHandle metrics,
-        CancellationToken cancellationToken,
-        WireObfuscator? wire)
+        CancellationToken cancellationToken)
     {
         _knownClients = knownClients;
         _gamePort = gamePort;
@@ -52,7 +51,6 @@ public sealed class ReplySniffer : IDisposable
         _cipherGetter = cipherGetter;
         _metrics = metrics;
         _cancellationToken = cancellationToken;
-        _wire = wire;
 
         _socket = PlatformSockets.CreateSnifferSocket();
 
@@ -105,9 +103,8 @@ public sealed class ReplySniffer : IDisposable
 
             try
             {
-                var sealedFrame = _wire?.Wrap(frame) ?? frame;
-                _tunnel.Send(sealedFrame, _proxyServer);
-                _metrics.CountPacketsOut(sealedFrame.Length);
+                _tunnel.Send(frame, _proxyServer);
+                _metrics.CountPacketsOut(frame.Length);
             }
             catch (SocketException ex)
             {

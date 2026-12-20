@@ -6,6 +6,7 @@ using Proxify.Common.Crypto;
 using Proxify.Common.Metrics;
 using Proxify.Common.Protocol;
 using Proxify.Common.Sessions;
+using Proxify.Common.Transport;
 using Proxify.Common.Tcp;
 
 namespace Proxify.Client.Tcp;
@@ -47,10 +48,9 @@ public sealed class TcpRelay : IDisposable
 {
     private readonly IPAddress _gameIp;
     private readonly ushort _gamePort;
-    private readonly UdpClient _tunnel;
+    private readonly ITunnelTransport _tunnel;
     private readonly IPEndPoint _proxyServer;
     private readonly Func<TunnelCipher?> _cipherGetter;
-    private readonly WireObfuscator? _wire;
     private readonly TunnelMetricsHandle _metrics;
     private readonly ServerTcpStatus _serverTcp;
     private readonly ConcurrentDictionary<uint, TcpSession> _sessions = new();
@@ -59,12 +59,11 @@ public sealed class TcpRelay : IDisposable
     public TcpRelay(
         IPAddress gameIp,
         ushort gamePort,
-        UdpClient tunnel,
+        ITunnelTransport tunnel,
         IPEndPoint proxyServer,
         Func<TunnelCipher?> cipherGetter,
         TunnelMetricsHandle metrics,
-        ServerTcpStatus serverTcp,
-        WireObfuscator? wire)
+        ServerTcpStatus serverTcp)
     {
         _gameIp = gameIp;
         _gamePort = gamePort;
@@ -73,7 +72,6 @@ public sealed class TcpRelay : IDisposable
         _cipherGetter = cipherGetter;
         _metrics = metrics;
         _serverTcp = serverTcp;
-        _wire = wire;
     }
 
     /// <summary>Число соединений с игровым сервером (для метрик).</summary>
@@ -118,7 +116,7 @@ public sealed class TcpRelay : IDisposable
             return;
         }
 
-        var session = new TcpSession(connId, _gameIp, _gamePort, _tunnel, _proxyServer, _cipherGetter, _metrics, this, _wire);
+        var session = new TcpSession(connId, _gameIp, _gamePort, _tunnel, _proxyServer, _cipherGetter, _metrics, this);
         if (_sessions.TryAdd(connId, session))
         {
             _ = Task.Run(session.RunAsync);
@@ -192,10 +190,9 @@ public sealed class TcpRelay : IDisposable
         private readonly uint _connId;
         private readonly IPAddress _gameIp;
         private readonly ushort _gamePort;
-        private readonly UdpClient _tunnel;
+        private readonly ITunnelTransport _tunnel;
         private readonly IPEndPoint _proxyServer;
         private readonly Func<TunnelCipher?> _cipherGetter;
-        private readonly WireObfuscator? _wire;
         private readonly TunnelMetricsHandle _metrics;
         private readonly TcpRelay _relay;
         private readonly TcpReliableSender _sender;
@@ -211,12 +208,11 @@ public sealed class TcpRelay : IDisposable
             uint connId,
             IPAddress gameIp,
             ushort gamePort,
-            UdpClient tunnel,
+            ITunnelTransport tunnel,
             IPEndPoint proxyServer,
             Func<TunnelCipher?> cipherGetter,
             TunnelMetricsHandle metrics,
-            TcpRelay relay,
-            WireObfuscator? wire)
+            TcpRelay relay)
         {
             _connId = connId;
             _gameIp = gameIp;
@@ -226,7 +222,6 @@ public sealed class TcpRelay : IDisposable
             _cipherGetter = cipherGetter;
             _metrics = metrics;
             _relay = relay;
-            _wire = wire;
             _sender = new TcpReliableSender(connId, SendTcpDataFrame);
             _receiver = new TcpReliableReceiver(connId, payload => _toGame.Writer.TryWrite(payload), SendTcpAck);
         }
@@ -358,9 +353,8 @@ public sealed class TcpRelay : IDisposable
                 return;
 
             var frame = Frame.EncodeTcpData(connId, seq, payload, cipher);
-            var sealedFrame = _wire?.Wrap(frame) ?? frame;
-            _tunnel.Send(sealedFrame, _proxyServer);
-            _metrics.CountPacketsOut(sealedFrame.Length);
+            _tunnel.Send(frame, _proxyServer);
+            _metrics.CountPacketsOut(frame.Length);
             _metrics.CountRepliesRelayed();
         }
 
@@ -373,7 +367,7 @@ public sealed class TcpRelay : IDisposable
             if (cipher == null)
                 return;
 
-            _tunnel.Send(_wire?.Wrap(Frame.EncodeTcpAck(connId, ackSeq, cipher)) ?? Frame.EncodeTcpAck(connId, ackSeq, cipher), _proxyServer);
+            _tunnel.Send(Frame.EncodeTcpAck(connId, ackSeq, cipher), _proxyServer);
         }
 
         private void SendClose()
@@ -389,7 +383,7 @@ public sealed class TcpRelay : IDisposable
             // датаграмма может пропасть, поэтому отправляем несколько раз (повторы
             // на принимающей стороне идемпотентны). Шифруем один раз — все копии
             // идентичны.
-            var frame = _wire?.Wrap(Frame.EncodeTcpClose(_connId, cipher)) ?? Frame.EncodeTcpClose(_connId, cipher);
+            var frame = Frame.EncodeTcpClose(_connId, cipher);
             for (var i = 0; i < 3; i++)
             {
                 try

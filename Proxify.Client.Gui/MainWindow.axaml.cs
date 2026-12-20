@@ -12,7 +12,6 @@ using Proxify.Client.Sessions;
 using Proxify.Common.Crypto;
 using Proxify.Common.Metrics;
 using Proxify.Common.Networking;
-using Proxify.Common.Quic;
 
 namespace Proxify.Client.Gui;
 
@@ -103,40 +102,28 @@ public sealed partial class MainWindow : Window
         if (_running)
             return;
 
-        if (!TryBuildSession(out var proxyServer, out var identityKey, out var localPort, out var wireMode,
-                out var quicServerName, out var metricsPort))
+        if (!TryBuildSession(out var proxyServer, out var identityKey, out var localPort, out var metricsPort))
             return;
 
         SaveSettingsFromUi();
 
         SetRunning(true);
-        AppendLine($"[gui] Запуск: сервер {proxyServer}, локальный порт {(localPort?.ToString() ?? "авто")}, " +
-                   $"маскировка: {DescribeMode(wireMode)}.");
+        AppendLine($"[gui] Запуск: сервер {proxyServer}, локальный порт {(localPort?.ToString() ?? "авто")}.");
 
         _runCts = new CancellationTokenSource();
-        _ = RunSessionAsync(proxyServer, identityKey, localPort, wireMode, quicServerName, metricsPort, _runCts.Token);
+        _ = RunSessionAsync(proxyServer, identityKey, localPort, metricsPort, _runCts.Token);
     }
 
     private bool TryBuildSession(
         out IPEndPoint proxyServer,
         out ECDsa identityKey,
         out int? localPort,
-        out WireObfuscationMode wireMode,
-        out string quicServerName,
         out int? metricsPort)
     {
         proxyServer = null!;
         identityKey = null!;
         localPort = null;
         metricsPort = null;
-        wireMode = SelectedObfuscationMode();
-        quicServerName = QuicServerNameBox.Text?.Trim() ?? "";
-
-        if (wireMode == WireObfuscationMode.Quic && quicServerName.Length == 0)
-        {
-            ShowWarning("Укажите имя сервера для SNI в режиме QUIC (например, www.cloudflare.com).");
-            return false;
-        }
 
         var host = HostBox.Text?.Trim() ?? "";
         var tunnelPortText = TunnelPortBox.Text?.Trim() ?? "";
@@ -184,8 +171,6 @@ public sealed partial class MainWindow : Window
         IPEndPoint proxyServer,
         ECDsa identityKey,
         int? localPort,
-        WireObfuscationMode wireMode,
-        string quicServerName,
         int? metricsPort,
         CancellationToken token)
     {
@@ -201,7 +186,7 @@ public sealed partial class MainWindow : Window
 
         try
         {
-            await RunTunnelAsync(proxyServer, identityKey, localPort, wireMode, quicServerName, metrics, token);
+            await RunTunnelAsync(proxyServer, identityKey, localPort, metrics, token);
         }
         finally
         {
@@ -216,15 +201,13 @@ public sealed partial class MainWindow : Window
         IPEndPoint proxyServer,
         ECDsa identityKey,
         int? localPort,
-        WireObfuscationMode wireMode,
-        string quicServerName,
         TunnelMetrics metrics,
         CancellationToken token)
     {
         ProxySession? session;
         try
         {
-            session = await ProxySession.CreateAsync(proxyServer, identityKey, localPort, wireMode, quicServerName, metrics);
+            session = await ProxySession.CreateAsync(proxyServer, identityKey, localPort, metrics);
         }
         catch (Exception ex)
         {
@@ -512,8 +495,6 @@ public sealed partial class MainWindow : Window
         StopButton.IsEnabled = running;
         HostBox.IsReadOnly = running;
         TunnelPortBox.IsReadOnly = running;
-        ObfuscationModeBox.IsEnabled = !running;
-        QuicServerNameBox.IsEnabled = !running && SelectedObfuscationMode() == WireObfuscationMode.Quic;
         PrivateKeyBox.IsReadOnly = running || PrivateKeyBox.IsReadOnly;
         LoadKeyButton.IsEnabled = !running;
         StatusText.Text = running ? "Статус: работает" : "Статус: остановлен";
@@ -533,10 +514,6 @@ public sealed partial class MainWindow : Window
         var settings = GuiSettings.Load();
         HostBox.Text = settings.ServerHost;
         TunnelPortBox.Text = settings.TunnelPort;
-        ObfuscationModeBox.SelectedIndex = ModeIndex(settings.ObfuscationMode, settings.WireObfuscation);
-        QuicServerNameBox.Text = settings.QuicServerName.Length > 0
-            ? settings.QuicServerName
-            : QuicConnection.DefaultServerName;
         _keyFilePath = settings.KeyFilePath;
 
         if (_keyFilePath.Length > 0 && File.Exists(_keyFilePath))
@@ -559,50 +536,7 @@ public sealed partial class MainWindow : Window
             ServerHost = HostBox.Text?.Trim() ?? "",
             TunnelPort = TunnelPortBox.Text?.Trim() ?? "",
             KeyFilePath = _keyFilePath,
-            ObfuscationMode = ModeName(SelectedObfuscationMode()),
-            // Прежнее поле держим в синхроне, чтобы старые версии GUI не теряли
-            // настройку маскировки.
-            WireObfuscation = SelectedObfuscationMode() != WireObfuscationMode.Off,
-            QuicServerName = QuicServerNameBox.Text?.Trim() ?? "",
         }.Save();
     }
 
-    // ---------- Режим маскировки ----------
-
-    private void ObfuscationModeBox_OnSelectionChanged(object? sender, SelectionChangedEventArgs e)
-    {
-        // Поле SNI имеет смысл только для режима quic.
-        if (QuicServerNameBox != null)
-            QuicServerNameBox.IsEnabled = !_running && SelectedObfuscationMode() == WireObfuscationMode.Quic;
-    }
-
-    private WireObfuscationMode SelectedObfuscationMode() => ObfuscationModeBox.SelectedIndex switch
-    {
-        1 => WireObfuscationMode.Random,
-        2 => WireObfuscationMode.Quic,
-        _ => WireObfuscationMode.Off
-    };
-
-    private static int ModeIndex(string? modeName, bool legacyFlag) => modeName?.Trim().ToLowerInvariant() switch
-    {
-        "random" => 1,
-        "quic" => 2,
-        "off" => 0,
-        // Настройки без поля режима: берём прежний переключатель.
-        _ => legacyFlag ? 1 : 0
-    };
-
-    private static string ModeName(WireObfuscationMode mode) => mode switch
-    {
-        WireObfuscationMode.Random => "random",
-        WireObfuscationMode.Quic => "quic",
-        _ => "off"
-    };
-
-    private static string DescribeMode(WireObfuscationMode mode) => mode switch
-    {
-        WireObfuscationMode.Random => "шифрование датаграммы",
-        WireObfuscationMode.Quic => "QUIC v1",
-        _ => "выключена"
-    };
 }

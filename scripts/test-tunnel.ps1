@@ -11,12 +11,7 @@ param(
     [int]$TcpPort = 27555,
     [int]$GamePort = 7777,
     [switch]$Tcp = $true,
-    [switch]$NoTcp,
-    # Включить внешнюю маскировку туннеля (по умолчанию выключена, как в конфигах).
-    [switch]$Obfuscation,
-    # Режим маскировки: off, random (прежний AEAD-конверт) или quic.
-    [ValidateSet("off", "random", "quic")]
-    [string]$ObfuscationMode = ""
+    [switch]$NoTcp
 )
 
 $ErrorActionPreference = "Stop"
@@ -121,49 +116,21 @@ function New-TestUdp {
 }
 
 function Receive-TunnelFrame {
-    # Принимает датаграмму; при включённой маскировке снимает внешнюю оболочку
-    # (wire-ключ s2c) и возвращает внутренний кадр.
+    # Принимает кадр туннеля как есть (внешней оболочки нет).
     param([System.Net.Sockets.UdpClient]$Socket, [int]$TimeoutMs, [string]$What)
     $Socket.Client.ReceiveTimeout = $TimeoutMs
     $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
     $data = $Socket.Receive([ref]$ep)
-    if ($script:useWire) {
-        try {
-            $inner = Unwrap-Data -Key $script:wireKeyS2C -Blob $data
-        } catch {
-            throw "${What}: получен нераспознаваемый датаграмм (не прошёл внешний AEAD-слой)"
-        }
-    } else {
-        $inner = $data
+    if ($data.Length -lt 3 -or $data[0] -ne 0xC0 -or $data[1] -ne 0xDE) {
+        throw "${What}: в кадре нет magic"
     }
-    if ($inner.Length -lt 3 -or $inner[0] -ne 0xC0 -or $inner[1] -ne 0xDE) {
-        throw "${What}: во внутреннем кадре нет magic"
-    }
-    return , $inner
-}
-
-function Initialize-WireKeys {
-    # Внешние ключи маскировки из SPKI публичного ключа клиента (как WireObfuscator).
-    param([System.Security.Cryptography.ECDsa]$IdentityKey)
-    $spki = $IdentityKey.ExportSubjectPublicKeyInfo()
-    $script:wireKeyC2S = [System.Security.Cryptography.HKDF]::DeriveKey(
-        [System.Security.Cryptography.HashAlgorithmName]::SHA256,
-        $spki, 32,
-        [Text.Encoding]::UTF8.GetBytes("proxify-wire-v2"),
-        [Text.Encoding]::UTF8.GetBytes("proxify-wire-v2-c2s"))
-    $script:wireKeyS2C = [System.Security.Cryptography.HKDF]::DeriveKey(
-        [System.Security.Cryptography.HashAlgorithmName]::SHA256,
-        $spki, 32,
-        [Text.Encoding]::UTF8.GetBytes("proxify-wire-v2"),
-        [Text.Encoding]::UTF8.GetBytes("proxify-wire-v2-s2c"))
+    return , $data
 }
 
 function Send-TunnelFrame {
-    # При включённой маскировке шифрует внутренний кадр внешней оболочкой
-    # (wire-ключ c2s); при выключенной отправляет внутренний формат как есть.
+    # Отправляет кадр туннеля как есть (внешней оболочки нет).
     param([byte[]]$Inner)
-    $datagram = if ($script:useWire) { Wrap-Data -Key $script:wireKeyC2S -Plain $Inner } else { $Inner }
-    [void]$tunnel.Send($datagram, $datagram.Length, "127.0.0.1", $TunnelPort)
+    [void]$tunnel.Send($Inner, $Inner.Length, "127.0.0.1", $TunnelPort)
 }
 
 function Build-AuthFrame {
@@ -365,16 +332,6 @@ if (-not [string]::IsNullOrEmpty($TcpKey)) {
     $tcpIdentity.GenerateKey([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
 }
 
-# Режим маскировки для теста. -Obfuscation — прежний переключатель, он равносилен
-# random. Режим quic этот скрипт не покрывает: чтобы отправлять пакеты QUIC, нужен
-# сам код клиента, поэтому его проверяет Proxify.SelfTest.
-$mode = if (-not [string]::IsNullOrEmpty($ObfuscationMode)) { $ObfuscationMode } elseif ($Obfuscation.IsPresent) { "random" } else { "off" }
-if ($mode -eq "quic") {
-    throw "Режим quic не поддерживается этим скриптом: он собирает кадры туннеля сам, а пакеты QUIC собирает клиент. Проверьте: dotnet run --project Proxify.SelfTest"
-}
-$script:wireMode = $mode
-$script:useWire = $mode -ne "off"
-
 $workDir = Join-Path $env:TEMP "proxify-test-$(Get-Random)"
 New-Item -ItemType Directory -Path $workDir | Out-Null
 
@@ -388,7 +345,6 @@ if ([string]::IsNullOrEmpty($configPath)) {
     Set-Content -LiteralPath $publicKeyFile -Value $publicPem -NoNewline
     Set-Content -LiteralPath $tcpPublicKeyFile -Value $tcpPublicPem -NoNewline
     $configPath = Join-Path $workDir "server.yml"
-    $obfValue = if ($script:useWire) { "random" } else { "false" }
     $yaml = @"
 ---
 # Автоконфиг теста: каждое правило = отдельный прокси-клиент со своим ключом.
@@ -399,14 +355,12 @@ ${Port}:$($GamePort):
   gameIp: 127.0.0.1
   capture: true
   aliases: false
-  obfuscation: $obfValue
 
 # TCP-правило: публичный порт $TcpPort -> игровой TCP-порт $GamePort
 $($TcpPort):$($GamePort) tcp:
   name: tcp-test
   publicKey: tcp-client-public.pem
   gameIp: 127.0.0.1
-  obfuscation: $obfValue
 "@
     Set-Content -LiteralPath $configPath -Value $yaml
 }
@@ -421,8 +375,6 @@ if (-not [string]::IsNullOrEmpty($TcpKey)) {
 }
 Write-Host "Порт туннеля   : $TunnelPort"
 Write-Host "Порт игроков   : UDP=$Port TCP=$TcpPort (в авто-конфиге)"
-$maskingLabel = if ($script:useWire) { 'вкл, режим ' + $mode } else { 'ВЫКЛЮЧЕНА (по умолчанию)' }
-Write-Host "Маскировка     : $maskingLabel"
 Write-Host ""
 
 $serverLog = Join-Path $workDir "server.out.log"
@@ -443,7 +395,6 @@ function Open-Session {
         [string]$Tag
     )
     $script:tunnel = New-TestUdp
-    Initialize-WireKeys -IdentityKey $IdentityKey
 
     $nonce = New-Object byte[] 16
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -521,20 +472,7 @@ try {
             $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
             try { $rng.GetBytes($badNonce) } finally { $rng.Dispose() }
             $badAuth = Build-AuthFrame -Key $badKey -Ecdh $badEcdh -Nonce $badNonce
-            if ($script:useWire) {
-                # Оборачиваем Auth ключами ЧУЖОГО клиента (как делал бы реальный клиент
-                # с незарегистрированной парой): сервер не сможет расшифровать кадр.
-                $badSpki = $badKey.ExportSubjectPublicKeyInfo()
-                $badWire = [System.Security.Cryptography.HKDF]::DeriveKey(
-                    [System.Security.Cryptography.HashAlgorithmName]::SHA256,
-                    $badSpki, 32,
-                    [Text.Encoding]::UTF8.GetBytes("proxify-wire-v2"),
-                    [Text.Encoding]::UTF8.GetBytes("proxify-wire-v2-c2s"))
-                $badDatagram = Wrap-Data -Key $badWire -Plain $badAuth
-            } else {
-                # Маскировка выключена: чужой клиент шлёт открытый Auth.
-                $badDatagram = $badAuth
-            }
+            $badDatagram = $badAuth
             $negTunnel = New-TestUdp
             try {
                 [void]$negTunnel.Send($badDatagram, $badDatagram.Length, "127.0.0.1", $TunnelPort)

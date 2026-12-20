@@ -13,19 +13,6 @@ public sealed class GuiSettings
     public string KeyFilePath { get; set; } = "";
 
     /// <summary>
-    /// Прежний переключатель внешней маскировки: оставлен для совместимости со
-    /// старыми файлами настроек. Если <see cref="ObfuscationMode"/> не задан,
-    /// режим определяется этим флагом.
-    /// </summary>
-    public bool WireObfuscation { get; set; }
-
-    /// <summary>Имя режима маскировки: off, random или quic.</summary>
-    public string ObfuscationMode { get; set; } = "";
-
-    /// <summary>Имя сервера для SNI в ClientHello режима quic.</summary>
-    public string QuicServerName { get; set; } = "";
-
-    /// <summary>
     /// TCP-порт экспорта метрик Prometheus (GET /metrics). Пусто — метрики
     /// выключены: счётчики накапливаются, но никто их не забирает.
     /// </summary>

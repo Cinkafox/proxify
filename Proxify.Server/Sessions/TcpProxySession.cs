@@ -4,6 +4,7 @@ using Proxify.Common.Crypto;
 using Proxify.Common.Metrics;
 using Proxify.Common.Protocol;
 using Proxify.Common.Sessions;
+using Proxify.Common.Transport;
 using Proxify.Common.Tcp;
 
 namespace Proxify.Server.Sessions;
@@ -18,7 +19,7 @@ public sealed class TcpProxySession : ProxySession
 {
     private long _nextTcpConnId;
 
-    public TcpProxySession(ClientSession client, UdpClient tunnel, AsyncWorkQueue tunnelWork, TunnelMetricsHandle metrics)
+    public TcpProxySession(ClientSession client, ITunnelTransport tunnel, AsyncWorkQueue tunnelWork, TunnelMetricsHandle metrics)
         : base(client, tunnel, tunnelWork, metrics)
     {
     }
@@ -79,7 +80,7 @@ public sealed class TcpProxySession : ProxySession
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [диагностика] Клиент '{Client.DisplayName}': новый TCP-клиент {remote} (connId {connId}).");
 
             var open = Frame.EncodeTcpOpen(remote.Address, (ushort)remote.Port, connId, cipher);
-            await Tunnel.SendAsync(SealFrame(open), proxy);
+            await Tunnel.SendAsync(open, proxy);
 
             _ = Task.Run(() => HandleTcpClientAsync(tcpClient, connId, sender));
         }
@@ -241,7 +242,7 @@ public sealed class TcpProxySession : ProxySession
             // TcpClose — управляющий кадр без подтверждения: дублируем, чтобы потеря
             // единственной датаграммы не оставила висящее соединение (повторы
             // идемпотентны). Шифруем один раз — все копии идентичны.
-            var frame = SealFrame(Frame.EncodeTcpClose(connId, cipher));
+            var frame = Frame.EncodeTcpClose(connId, cipher);
             for (var i = 0; i < 3; i++)
             {
                 await Tunnel.SendAsync(frame, proxy);
@@ -269,9 +270,9 @@ public sealed class TcpProxySession : ProxySession
         if (proxy == null || cipher == null)
             return;
 
-        var sealedFrame = SealFrame(Frame.EncodeTcpData(connId, seq, payload, cipher));
-        Metrics.CountPacketsOut(sealedFrame.Length);
-        Tunnel.Send(sealedFrame, proxy);
+        var frame = Frame.EncodeTcpData(connId, seq, payload, cipher);
+        Metrics.CountPacketsOut(frame.Length);
+        Tunnel.Send(frame, proxy);
     }
 
     /// <summary>
@@ -284,7 +285,7 @@ public sealed class TcpProxySession : ProxySession
         if (proxy == null || cipher == null)
             return;
 
-        Tunnel.Send(SealFrame(Frame.EncodeTcpAck(connId, ackSeq, cipher)), proxy);
+        Tunnel.Send(Frame.EncodeTcpAck(connId, ackSeq, cipher), proxy);
     }
 
     /// <summary>

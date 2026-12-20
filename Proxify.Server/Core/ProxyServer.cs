@@ -6,6 +6,7 @@ using Proxify.Common.Crypto;
 using Proxify.Common.Metrics;
 using Proxify.Common.Protocol;
 using Proxify.Common.Sessions;
+using Proxify.Common.Transport;
 using Proxify.Server.Sessions;
 
 namespace Proxify.Server.Core;
@@ -16,16 +17,11 @@ namespace Proxify.Server.Core;
 /// Владеет общим туннельным UDP-сокетом, создаёт по одному <see cref="ProxySession"/>
 /// (UDP- или TCP-правило) на каждого зарегистрированного клиента и распределяет
 /// кадры туннеля по сессиям.
-/// Все датаграммы приходят во внешней маскирующей оболочке (WireObfuscator): ключ
-/// выводится из зарегистрированного публичного ключа клиента, поэтому расшифровать
-/// кадр может только владелец соответствующего закрытого ключа. Расшифровка и
-/// служит опознанием клиента.
 ///
-/// Клиент опознаётся по своей криптографической личности (wire-ключу / подписи
-/// кадра Auth), а не по исходному IP-адресу. Это позволяет обслуживать несколько
-/// клиентов за одним адресом или NAT и не сбрасывает сессию при смене исходного
-/// порта (повторное подключение): для каждого кадра сервер подбирает сессию,
-/// чей wire-ключ успешно расшифровал датаграмму.
+/// Кадры Auth распределяются по клиентам проверкой подписи зарегистрированным
+/// публичным ключом. После рукопожатия кадры шифруются сессионным ключом и
+/// привязываются к адресу туннеля клиента; если адрес изменился (NAT), сессия
+/// находится проверкой аутентификации AES-GCM по сессионным ключам клиентов.
 /// </summary>
 public sealed class ProxyServer : IDisposable
 {
@@ -33,7 +29,7 @@ public sealed class ProxyServer : IDisposable
 
     public int TunnelPort { get; }
     public List<ProxySession> Sessions { get; } = new();
-    public UdpClient Tunnel { get; }
+    public ITunnelTransport Tunnel { get; }
     public TunnelMetrics Metrics { get; }
     public AsyncWorkQueue TunnelWork { get; }
 
@@ -42,7 +38,7 @@ public sealed class ProxyServer : IDisposable
         TunnelPort = tunnelPort;
         Metrics = metrics;
         metrics.TunnelPort.Set(tunnelPort);
-        Tunnel = new UdpClient(new IPEndPoint(IPAddress.Any, tunnelPort));
+        Tunnel = new UdpTunnelTransport(new IPEndPoint(IPAddress.Any, tunnelPort));
         TunnelWork = new AsyncWorkQueue(Math.Clamp(Environment.ProcessorCount, 2, 8));
 
         foreach (var config in configs)
@@ -85,12 +81,11 @@ public sealed class ProxyServer : IDisposable
         foreach (var session in Sessions)
         {
             var client = session.Client;
-var protocol = client.Config.Protocol == TunnelProtocol.Tcp
-            ? $"TCP (порт {client.Config.Port} -> игра {client.Config.GameIp}:{client.Config.GamePort})"
-            : $"UDP (порт {client.Config.Port} -> игра {client.Config.GameIp}:{client.Config.GamePort})";
+            var protocol = client.Config.Protocol == TunnelProtocol.Tcp
+                ? $"TCP (порт {client.Config.Port} -> игра {client.Config.GameIp}:{client.Config.GamePort})"
+                : $"UDP (порт {client.Config.Port} -> игра {client.Config.GameIp}:{client.Config.GamePort})";
             Console.WriteLine($"  Клиент '{client.DisplayName}':");
             Console.WriteLine($"    правило: {protocol}");
-            Console.WriteLine($"    маскировка туннеля: {DescribeMode(client.Config.ObfuscationMode)}");
             Console.WriteLine($"    публичный ключ: {DescribeKey(client.Config.PublicKeyPem)}");
             Console.WriteLine($"    статус        : {(client.Cipher == null ? "ждёт авторизации" : "сессия активна")}");
         }
@@ -141,52 +136,40 @@ var protocol = client.Config.Protocol == TunnelProtocol.Tcp
     {
         try
         {
-            foreach (var candidate in Sessions)
+            var frameType = Frame.PeekFrameType(data, data.Length);
+            if (frameType == Frame.TypeAuth)
             {
-                byte[] inner;
-                var isKnownEndpoint = candidate.Client.TunnelEndpoint?.Equals(from) == true;
-
-                if (candidate.Client.Wire != null)
+                foreach (var candidate in Sessions)
                 {
-                    var outcome = candidate.Client.Wire.Unwrap(data, data.Length, out inner);
-
-                    // Датаграмма не наша: ключ чужой или режим не совпадает. В режиме
-                    // quic служебный пакет (ACK, PING, CRYPTO) тоже не даёт кадра,
-                    // но это уже наш трафик — перебор кандидатов продолжать нельзя.
-                    if (outcome == WireOutcome.Unknown)
-                        continue;
-
-                    if (outcome == WireOutcome.Handshake || outcome == WireOutcome.Closed)
+                    if (HandleAuthFrame(candidate, from, data))
                         return;
                 }
-                else
+            }
+            else
+            {
+                foreach (var candidate in Sessions)
                 {
-                    if (!isKnownEndpoint &&
-                        Frame.PeekFrameType(data, data.Length) != Frame.TypeAuth)
-                    {
+                    var cipher = candidate.Client.Cipher;
+                    if (cipher == null)
                         continue;
-                    }
-                    inner = data;
-                }
 
-                var frameType = Frame.PeekFrameType(inner, inner.Length);
-                if (frameType != Frame.TypeAuth)
-                {
-                    if (candidate.Client.Cipher != null)
+                    var isKnownEndpoint = candidate.Client.TunnelEndpoint?.Equals(from) == true;
+                    if (!isKnownEndpoint && !CanDecryptFrame(data, frameType, cipher))
+                        continue;
+
+                    if (!isKnownEndpoint)
                     {
-                        await candidate.HandleFrameAsync(from, inner);
-                        return;
+                        candidate.Client.SetSession(from, cipher);
+                        Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [auth] Клиент '{candidate.Client.DisplayName}': адрес туннеля обновлён: {from}.");
                     }
 
-                    continue;
-                }
-
-                if (HandleAuthFrame(candidate, from, inner))
+                    await candidate.HandleFrameAsync(from, data);
                     return;
+                }
             }
 
             Metrics.UnauthorizedFrames.Inc();
-            LogUnknownFrame(from, data);
+            LogUnknownFrame(from);
         }
         catch (Exception ex)
         {
@@ -195,7 +178,17 @@ var protocol = client.Config.Protocol == TunnelProtocol.Tcp
     }
 
     /// <summary>
-    /// Разбирает и проверяет кадр Auth, расшифрованный wire-ключом кандидата.
+    /// Проверяет, относится ли зашифрованный кадр к сессии с этим ключом.
+    /// Используется, когда датаграмма пришла с нового адреса (например, после
+    /// смены порта NAT): аутентификация AES-GCM надёжно отличает чужой ключ.
+    /// </summary>
+    private static bool CanDecryptFrame(byte[] data, byte? frameType, TunnelCipher cipher)
+        => (frameType is Frame.TypeDataEncrypted or Frame.TypePing or Frame.TypePong or
+                         Frame.TypeTcpOpen or Frame.TypeTcpData or Frame.TypeTcpClose or Frame.TypeTcpAck)
+           && cipher.TryUnwrap(data.AsSpan(Frame.HeaderLength), out _);
+
+    /// <summary>
+    /// Разбирает и проверяет кадр Auth подписью кандидата.
     /// Подпись ECDSA подтверждает владение закрытым ключом; при успехе сессия
     /// активируется и запоминает текущий адрес отправителя для обратной отправки.
     /// Возвращает true, если кадр успешно принят этим кандидатом; false — кандидат
@@ -228,7 +221,7 @@ var protocol = client.Config.Protocol == TunnelProtocol.Tcp
         return true;
     }
 
-    private void LogUnknownFrame(IPEndPoint from, byte[] datagram)
+    private void LogUnknownFrame(IPEndPoint from)
     {
         var nowTicks = DateTime.UtcNow.Ticks;
         var prev = Interlocked.Read(ref _lastUnknownLogTicks);
@@ -237,19 +230,8 @@ var protocol = client.Config.Protocol == TunnelProtocol.Tcp
         if (Interlocked.CompareExchange(ref _lastUnknownLogTicks, nowTicks, prev) != prev)
             return;
 
-        Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [!] Кадр от неавторизованного адреса {from} — клиент должен сначала выполнить Auth." +
-                          (WireObfuscator.LooksLikeQuic(datagram, datagram.Length)
-                              ? " Датаграмма выглядит как пакет QUIC: проверерьте, что режим маскировки у клиента и сервера одинаков."
-                              : string.Empty));
+        Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] [!] Кадр от неавторизованного адреса {from} — клиент должен сначала выполнить Auth.");
     }
-
-    /// <summary>Человекочитаемое имя режима маскировки для журнала запуска.</summary>
-    private static string DescribeMode(WireObfuscationMode mode) => mode switch
-    {
-        WireObfuscationMode.Random => "шифрование датаграммы (AES-256-GCM)",
-        WireObfuscationMode.Quic => "пакеты QUIC v1 поверх HTTP/3",
-        _ => "выключена"
-    };
 
     private static string DescribeKey(string pem)
     {

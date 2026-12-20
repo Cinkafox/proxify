@@ -7,6 +7,7 @@ using Proxify.Common.Metrics;
 using Proxify.Common.Crypto;
 using Proxify.Common.Protocol;
 using Proxify.Common.Sessions;
+using Proxify.Common.Transport;
 
 namespace Proxify.Client.Sessions;
 
@@ -23,14 +24,13 @@ public sealed class TcpProxySession : ProxySession
     internal TcpProxySession(
         IPEndPoint proxyServer,
         ECDsa identityKey,
-        UdpClient tunnel,
-        WireObfuscator? wire,
+        ITunnelTransport tunnel,
         TunnelMetricsHandle metrics,
         AsyncWorkQueue work,
         TunnelCipher cipher,
         ClientConfig config,
         TunnelMetrics processMetrics)
-        : base(proxyServer, identityKey, tunnel, wire, metrics, work, cipher, config, processMetrics)
+        : base(proxyServer, identityKey, tunnel, metrics, work, cipher, config, processMetrics)
     {
     }
 
@@ -46,7 +46,7 @@ public sealed class TcpProxySession : ProxySession
     protected override void CreateComponents(CancellationToken ct)
     {
         var config = Config!;
-        _tcpRelay = new TcpRelay(config.GameIp, config.GamePort, Tunnel, ProxyServer, () => Cipher, Metrics, ServerTcp, Wire);
+        _tcpRelay = new TcpRelay(config.GameIp, config.GamePort, Tunnel, ProxyServer, () => Cipher, Metrics, ServerTcp);
     }
 
     protected override IEnumerable<Task> CreateProtocolTasks(CancellationToken ct) => Array.Empty<Task>();

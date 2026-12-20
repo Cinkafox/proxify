@@ -5,8 +5,8 @@ using Proxify.Common.Config;
 using Proxify.Common.Crypto;
 using Proxify.Common.Metrics;
 using Proxify.Common.Protocol;
-using Proxify.Common.Quic;
 using Proxify.Common.Sessions;
+using Proxify.Common.Transport;
 
 namespace Proxify.Server.Sessions;
 
@@ -23,8 +23,8 @@ public abstract class ProxySession : SharedProxySession
 {
     private readonly ClientSession _client;
 
-    protected ProxySession(ClientSession client, UdpClient tunnel, AsyncWorkQueue tunnelWork, TunnelMetricsHandle metrics)
-        : base(tunnel, metrics, tunnelWork, client.Wire)
+    protected ProxySession(ClientSession client, ITunnelTransport tunnel, AsyncWorkQueue tunnelWork, TunnelMetricsHandle metrics)
+        : base(tunnel, metrics, tunnelWork)
     {
         _client = client;
     }
@@ -90,9 +90,7 @@ public abstract class ProxySession : SharedProxySession
         var ack = Frame.EncodeAuthAck(sX, sY, proof);
         try
         {
-            // В режиме quic ответ — второй обмен: Initial с ServerHello и Handshake
-            // с кадром AuthAck, объединённые в одну даграмму.
-            Tunnel.Send(SealFrame(ack, WireFrameRole.Handshake), from);
+            Tunnel.Send(ack, from);
         }
         catch (Exception ex)
         {
@@ -116,7 +114,8 @@ public abstract class ProxySession : SharedProxySession
             if (Frame.TryDecodeControl(data, data.Length, Frame.TypePing, cipher, out var token))
             {
                 _client.TouchActivity();
-                await Tunnel.SendAsync(SealFrame(Frame.EncodePong(token, _client.Config.Protocol == TunnelProtocol.Tcp, cipher)), from);
+                var pong = Frame.EncodePong(token, _client.Config.Protocol == TunnelProtocol.Tcp, cipher);
+                await Tunnel.SendAsync(pong, from);
             }
             else
             {

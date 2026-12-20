@@ -10,6 +10,7 @@ using Proxify.Common.Metrics;
 using Proxify.Common.Networking;
 using Proxify.Common.Protocol;
 using Proxify.Common.Sessions;
+using Proxify.Common.Transport;
 
 namespace Proxify.Client.Sessions;
 
@@ -36,14 +37,13 @@ public sealed class UdpProxySession : ProxySession
     internal UdpProxySession(
         IPEndPoint proxyServer,
         ECDsa identityKey,
-        UdpClient tunnel,
-        WireObfuscator? wire,
+        ITunnelTransport tunnel,
         TunnelMetricsHandle metrics,
         AsyncWorkQueue work,
         TunnelCipher cipher,
         ClientConfig config,
         TunnelMetrics processMetrics)
-        : base(proxyServer, identityKey, tunnel, wire, metrics, work, cipher, config, processMetrics)
+        : base(proxyServer, identityKey, tunnel, metrics, work, cipher, config, processMetrics)
     {
     }
 
@@ -66,7 +66,7 @@ public sealed class UdpProxySession : ProxySession
 
         if (config.CaptureReplies)
         {
-            _sniffer = new ReplySniffer(IPAddress.Loopback, config.GamePort, KnownClients, Tunnel, ProxyServer, () => Cipher, Metrics, ct, Wire);
+            _sniffer = new ReplySniffer(IPAddress.Loopback, config.GamePort, KnownClients, Tunnel, ProxyServer, () => Cipher, Metrics, ct);
             _snifferTask = Task.Run(_sniffer.Run);
         }
     }

@@ -4,7 +4,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using Proxify.Common.Config;
 using Proxify.Common.Crypto;
-using Proxify.Common.Quic;
+using Proxify.Common.Transport;
 using Proxify.Common.Tcp;
 
 namespace Proxify.Server.Sessions;
@@ -31,18 +31,11 @@ public sealed class ClientSession : IDisposable
     public ClientConfig Config { get; }
     public ECDsa RegisteredKey { get; }
 
-    /// <summary>
-    /// Внешний слой маскировки датаграмм туннеля для этого клиента.
-    /// Ключи выводятся из зарегистрированного публичного ключа, поэтому
-    /// доступны сразу — ещё до рукопожатия (кадр Auth тоже приходит в оболочке).
-    /// </summary>
-    public WireObfuscator? Wire { get; }
-
     /// <summary>UDP-сокет игроков (только для UDP-правила; у TCP-клиента null).</summary>
-    public UdpClient? Udp { get; }
+    public ITunnelTransport? Udp { get; }
 
     /// <summary>TCP-прослушиватель игроков (только для TCP-правила; у UDP-клиента null).</summary>
-    public TcpListener? TcpListener { get; }
+    public ITransport? TcpListener { get; }
 
     /// <summary>TCP-соединения реальных клиентов: connId -> сокет.</summary>
     public ConcurrentDictionary<uint, TcpClient> TcpClients { get; } = new();
@@ -64,13 +57,10 @@ public sealed class ClientSession : IDisposable
     {
         Config = config;
         RegisteredKey = TunnelKeys.ImportPublicPem(config.PublicKeyPem);
-        Wire = config.ObfuscationEnabled
-            ? WireObfuscator.Create(RegisteredKey, weAreClient: false, config.ObfuscationMode, QuicConnection.DefaultServerName)
-            : null;
         if (config.Protocol == TunnelProtocol.Tcp)
-            TcpListener = new TcpListener(IPAddress.Any, config.Port);
+            TcpListener = new TcpListenerTransport(config.Port);
         else
-            Udp = new UdpClient(new IPEndPoint(IPAddress.Any, config.Port));
+            Udp = new UdpTunnelTransport(new IPEndPoint(IPAddress.Any, config.Port));
     }
 
     /// <summary>
@@ -82,10 +72,6 @@ public sealed class ClientSession : IDisposable
         Interlocked.Exchange(ref _tunnelEndpoint, endpoint);
         Volatile.Write(ref _cipher, cipher);
         Interlocked.Exchange(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
-
-        // Ключи пакетов 1-RTT выводятся из того же сессионного ключа, что и
-        // внутренний шифр: после рукопожатия кадры идут в потоке 1-RTT.
-        Wire?.AttachSessionKey(cipher.ExportSessionKey());
     }
 
     public void TouchActivity() => Interlocked.Exchange(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
@@ -97,6 +83,7 @@ public sealed class ClientSession : IDisposable
         RegisteredKey.Dispose();
         Udp?.Dispose();
         TcpListener?.Stop();
+        TcpListener?.Dispose();
         foreach (var client in TcpClients.Values)
             client.Close();
         foreach (var sender in TcpSenders.Values)

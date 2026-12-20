@@ -20,7 +20,6 @@ namespace Proxify.Common.Config;
 ///   gameIp     — IPv4 игрового сервера на машине B (по умолчанию 127.0.0.1).
 ///   capture    — перехват ответов игрового сервера (по умолч. true; только UDP).
 ///   aliases    — loopback-алиасы реальных IP игроков (по умолч. true; только UDP).
-///   obfuscation— внешняя маскировка туннеля WireObfuscator (по умолч. false).
 ///   name       — отображаемое имя клиента (для логов; необязательно).
 ///
 /// Каждое правило — отдельный прокси-клиент: своя пара ключей, своя авторизация
@@ -144,15 +143,14 @@ public static class ServerConfig
                 "#   27015:7777 tcp  TCP: публичный TCP-порт 27015 -> игровой TCP-порт 7777\n" +
                 "#\n" +
                 "# Поля: publicKey (обязательно), gameIp (по умолч. 127.0.0.1),\n" +
-                "# capture/aliases (по умолч. true, только UDP), obfuscation (по умолч. false),\n" +
-                "# name (необязательно). Публичный ключ — путь к PEM-файлу или PEM-текст (блок '|').\n" +
+                "# capture/aliases (по умолч. true, только UDP), name (необязательно).\n" +
+                "# Публичный ключ — путь к PEM-файлу или PEM-текст (блок '|').\n" +
                 "27015:7777:\n" +
                 "  name: client1\n" +
                 "  publicKey: client-public.pem\n" +
                 "  gameIp: 127.0.0.1\n" +
                 "  capture: true\n" +
-                "  aliases: true\n" +
-                "  obfuscation: false\n";
+                "  aliases: true\n";
             File.WriteAllText(path, text);
             return true;
         }
@@ -318,17 +316,6 @@ public static class ServerConfig
                     result.LoopbackAliases = aliases;
                     break;
 
-                case "obfuscation":
-                    if (!TryParseObfuscation(value, out var obfuscation))
-                    {
-                        error = $"Конфиг '{configPath}', правило '{ruleKey}': 'obfuscation' должен быть true, false или именем режима (off, random, quic).";
-                        return false;
-                    }
-
-                    // Булево поле остаётся только для чтения прежним кодом.
-                    result.ObfuscationMode = obfuscation;
-                    break;
-
                 default:
                     error = $"Конфиг '{configPath}', правило '{ruleKey}': неизвестное поле '{field}'.";
                     return false;
@@ -354,36 +341,6 @@ public static class ServerConfig
 
         client = result;
         return true;
-    }
-
-    /// <summary>
-    /// Разбирает 'obfuscation'. Прежние true/false/yes/no/on/off/0/1 сохраняют
-    /// прежнее поведение (шифрование датаграммы целиком либо его отсутствие),
-    /// дополнительно принимаются имена режимов: random и quic.
-    /// </summary>
-    private static bool TryParseObfuscation(YamlValue value, out WireObfuscationMode mode)
-    {
-        mode = WireObfuscationMode.Off;
-        if (value.Kind != YamlKind.Scalar)
-            return false;
-
-        if (TryBool(value, out var flag))
-        {
-            mode = flag ? WireObfuscationMode.Random : WireObfuscationMode.Off;
-            return true;
-        }
-
-        switch (value.Scalar.Trim().ToLowerInvariant())
-        {
-            case "random":
-                mode = WireObfuscationMode.Random;
-                return true;
-            case "quic":
-                mode = WireObfuscationMode.Quic;
-                return true;
-            default:
-                return false;
-        }
     }
 
     private static bool TryBool(YamlValue value, out bool result)

@@ -37,8 +37,6 @@ var session = await ProxySession.CreateAsync(
     options.ProxyServer,
     options.IdentityKey,
     options.LocalPort,
-    options.WireObfuscationMode,
-    options.QuicServerName,
     metrics);
 if (session == null)
     return 1;

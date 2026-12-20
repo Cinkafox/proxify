@@ -4,18 +4,19 @@ using System.Threading.Channels;
 using Proxify.Common.Metrics;
 using Proxify.Common.Protocol;
 using Proxify.Common.Sessions;
+using Proxify.Common.Transport;
 
 namespace Proxify.Server.Sessions;
 
 /// <summary>
 /// Обработчик UDP-правила: принимает UDP-пакеты игроков на <see cref="ClientSession.Udp"/>
 /// (порт игроков) и передаёт их прокси-клиенту, а кадры данных из туннеля (ответы
-/// игрового сервера) отправляет игрокам. Ответы заворачивает в <see cref="UdpClient"/>
-/// с исходным адресом игрока, маскируя реальный IP машины B.
+/// игрового сервера) отправляет игрокам. Ответы заворачивает в <see cref="ITunnelTransport"/>
+/// с исходным адресом игрока, подменяя реальный IP машины B.
 /// </summary>
 public sealed class UdpProxySession : ProxySession
 {
-    public UdpProxySession(ClientSession client, UdpClient tunnel, AsyncWorkQueue tunnelWork, TunnelMetricsHandle metrics)
+    public UdpProxySession(ClientSession client, ITunnelTransport tunnel, AsyncWorkQueue tunnelWork, TunnelMetricsHandle metrics)
         : base(client, tunnel, tunnelWork, metrics)
     {
     }
@@ -79,9 +80,8 @@ public sealed class UdpProxySession : ProxySession
 
             Metrics.CountPacketsIn(data.Length);
             var frame = Frame.EncodeData(from.Address, (ushort)from.Port, data, cipher);
-            var sealedFrame = SealFrame(frame);
-            Metrics.CountPacketsOut(sealedFrame.Length);
-            await Tunnel.SendAsync(sealedFrame, proxyEndpoint);
+            Metrics.CountPacketsOut(frame.Length);
+            await Tunnel.SendAsync(frame, proxyEndpoint);
         }
         catch (Exception ex)
         {

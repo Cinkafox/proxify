@@ -355,12 +355,12 @@ public sealed class TunnelMetricsHandle
         _frameBytes.Observe(payloadBytes);
     }
 
-    /// <summary>Отправлен кадр в туннель: <paramref name="wireBytes"/> — размер кадра на проводе.</summary>
-    public void CountPacketsOut(long wireBytes)
+    /// <summary>Отправлен кадр в туннель: <paramref name="frameBytes"/> — размер кадра.</summary>
+    public void CountPacketsOut(long frameBytes)
     {
         _packetsOut.Inc();
-        _bytesOut.Inc(wireBytes);
-        _frameBytes.Observe(wireBytes);
+        _bytesOut.Inc(frameBytes);
+        _frameBytes.Observe(frameBytes);
     }
 
     /// <summary>Кадр передан игровому серверу (впрыснут в игру).</summary>
