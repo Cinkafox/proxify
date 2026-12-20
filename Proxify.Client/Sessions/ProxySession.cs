@@ -46,6 +46,8 @@ public sealed class ProxySession : SharedProxySession
     private TaskCompletionSource<bool>? _authTcs;
     private long _lastPongTicks;
     private byte[] _lastPingToken = Array.Empty<byte>();
+    private int _lastSendErrorCode = -1;
+    private long _lastSendErrorLogTicks;
 
     private readonly TunnelMetrics _processMetrics;
 
@@ -474,12 +476,37 @@ public sealed class ProxySession : SharedProxySession
         }
         catch (SocketException ex)
         {
-            Console.WriteLine($"[auth] Ошибка отправки Auth: {ex.Message}");
+            LogTunnelSendError("[auth] Ошибка отправки Auth", ex);
         }
         catch (ObjectDisposedException)
         {
             // сокет закрыт — выходим из рукопожатия
         }
+    }
+
+    /// <summary>
+    /// Логирует ошибку отправки кадра в туннель. Повтор одного и того же кода ошибки
+    /// подавляется на ~30 с, чтобы при длительном обрыве журнал не заваливался.
+    /// Для ошибок «unreachable» подсказывает проверить VPN-туннель.
+    /// </summary>
+    private void LogTunnelSendError(string prefix, SocketException ex)
+    {
+        var code = (int)ex.SocketErrorCode;
+        var now = DateTime.UtcNow.Ticks;
+
+        var prevCode = Volatile.Read(ref _lastSendErrorCode);
+        var prevTicks = Interlocked.Read(ref _lastSendErrorLogTicks);
+        if (prevCode == code && now - prevTicks < TimeSpan.FromSeconds(30).Ticks)
+            return;
+
+        Interlocked.Exchange(ref _lastSendErrorCode, code);
+        Interlocked.Exchange(ref _lastSendErrorLogTicks, now);
+
+        Console.WriteLine($"{prefix}: {ex.Message} ({ex.SocketErrorCode})");
+        if (ex.SocketErrorCode is SocketError.HostUnreachable or SocketError.NetworkUnreachable)
+            Console.WriteLine("[!] Маршрут до прокси-сервера недоступен — проверьте VPN/AmneziaWG-туннель до машины A.");
+        else if (ex.SocketErrorCode is SocketError.ConnectionRefused or SocketError.ConnectionReset)
+            Console.WriteLine("[!] Порт туннеля сервера недоступен — проверьте, что прокси-сервер запущен и порт открыт.");
     }
 
     /// <summary>
@@ -631,9 +658,11 @@ public sealed class ProxySession : SharedProxySession
                     await Tunnel.SendAsync(ping, ProxyServer);
                 }
             }
-            catch (SocketException)
+            catch (SocketException ex)
             {
-                // сервер временно недоступен — повторим через интервал
+                // Сервер временно недоступен — повторяем через интервал, но сообщаем
+                // причину (с подавлением повторов), чтобы был виден обрыв туннеля.
+                LogTunnelSendError("[tunnel] Ошибка отправки PING", ex);
             }
             catch (ObjectDisposedException)
             {

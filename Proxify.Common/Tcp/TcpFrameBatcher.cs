@@ -26,11 +26,16 @@ namespace Proxify.Common.Tcp;
 public sealed class TcpFrameBatcher : IDisposable
 {
     /// <summary>
-    /// Максимальный размер полезной нагрузки одного кадра TcpData. При 1400 байтах
-    /// полная UDP-датаграмма (3 magic + 1 тип + 12 nonce + 16 tag + 4 connId + 1400)
-    /// не превышает 1500-байтовый MTU и не фрагментируется на уровне IP.
+    /// Максимальный размер полезной нагрузки одного кадра TcpData.
+    ///
+    /// Подобрано под туннели с пониженным MTU (AmneziaWG/WireGuard): полная
+    /// UDP-датаграмма кадра — 3 magic + 1 тип + 12 nonce + 16 tag + 2 длина +
+    /// 8 connId/seq + payload ≈ 42 + payload байт. При 1200 байтах полезной
+    /// нагрузки датаграмма не превышает ~1310 байт, то есть помещается даже в
+    /// консервативный MTU 1280–1420 VPN-туннеля и не фрагментируется/не теряется.
+    /// Для прямого (не-VPN) соединения значение можно поднять обратно к 1400.
     /// </summary>
-    public const int MaxFramePayload = 1400;
+    public const int MaxFramePayload = 1200;
 
     /// <summary>До скольких байт сканировать буфер в поисках конца HTTP-заголовков.</summary>
     public const int HeaderEndScanLimit = 8192;
