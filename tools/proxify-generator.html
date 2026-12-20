@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Proxify — генератор конфигурации</title>
+<style>
+  :root {
+    --bg: #0f1216;
+    --panel: #171b22;
+    --panel2: #1e242e;
+    --border: #2a3240;
+    --text: #e6e9ef;
+    --muted: #8b95a5;
+    --accent: #4da3ff;
+    --accent2: #2f81f7;
+    --ok: #37c977;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  .wrap { max-width: 1060px; margin: 0 auto; padding: 24px 20px 80px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .subtitle { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
+  .subtitle code { color: var(--accent); }
+
+  .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 20px; flex-wrap: wrap; }
+  .tab {
+    padding: 9px 16px; border: 1px solid var(--border); border-bottom: none;
+    background: var(--panel); color: var(--muted); cursor: pointer;
+    border-radius: 8px 8px 0 0; font-size: 14px;
+  }
+  .tab.active { background: var(--panel2); color: var(--text); border-color: var(--accent); }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 20px; margin-bottom: 20px;
+  }
+  .card h2 { margin: 0 0 12px; font-size: 16px; }
+  .card h2 .num { color: var(--accent); }
+
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  .field input, .field select {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 8px 10px; border-radius: 8px; font-size: 14px; min-width: 0;
+  }
+  .field input:focus, .field select:focus { outline: none; border-color: var(--accent); }
+  .field input[type=number] { width: 120px; }
+  .field input.short { width: 120px; }
+  .field input.ip { width: 180px; }
+  .field textarea {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 10px; border-radius: 8px; font-family: var(--mono); font-size: 12.5px;
+    min-height: 120px; resize: vertical; width: 100%;
+  }
+  .field textarea:focus { outline: none; border-color: var(--accent); }
+
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--accent2); color: #fff; border: none; cursor: pointer;
+    padding: 9px 16px; border-radius: 8px; font-size: 14px; font-weight: 500;
+  }
+  .btn:hover { background: var(--accent); }
+  .btn.ghost { background: var(--panel2); color: var(--text); border: 1px solid var(--border); }
+  .btn.ghost:hover { border-color: var(--accent); }
+  .btn.sm { padding: 5px 10px; font-size: 12.5px; }
+  .btn.green { background: #1f8a4c; }
+  .btn.green:hover { background: #27a55b; }
+
+  .rules-table { width: 100%; border-collapse: collapse; }
+  .rules-table th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 500; padding: 4px 6px; }
+  .rules-table td { padding: 6px; vertical-align: middle; }
+  .rules-table select, .rules-table input {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 7px 8px; border-radius: 7px; font-size: 13.5px; width: 100%;
+  }
+  .rules-table input[type=number] { width: 100px; }
+
+  pre.output {
+    background: #0b0e12; border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px; overflow: auto; font-family: var(--mono); font-size: 12.5px;
+    line-height: 1.45; white-space: pre; color: #cdd6e4; max-height: 420px; margin: 0;
+  }
+  .actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+
+  .note { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+  .note b { color: var(--text); }
+  .hint { color: var(--muted); font-size: 12px; margin: 2px 0 12px; }
+  .kv { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .kv code { font-family: var(--mono); font-size: 13px; background: var(--panel2); padding: 2px 7px; border-radius: 6px; color: var(--ok); }
+
+  .check { display: flex; align-items: center; gap: 8px; font-size: 13.5px; }
+  .check input { width: 16px; height: 16px; }
+  .spacer { flex: 1; }
+  .radio { display: flex; gap: 18px; font-size: 13.5px; align-items: center; }
+  .radio label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Proxify — генератор</h1>
+  <p class="subtitle">Ключи · <code>server.yml</code> · <code>docker-compose.yml</code> — всё локально в браузере, ничего не отправляется наружу.</p>
+
+  <div class="tabs">
+    <div class="tab active" data-tab="keys">1 · Ключи</div>
+    <div class="tab" data-tab="config">2 · Конфиг сервера</div>
+    <div class="tab" data-tab="compose">3 · Docker Compose</div>
+  </div>
+
+  <!-- ===================== KEYS ===================== -->
+  <section id="tab-keys">
+    <div class="card">
+      <h2><span class="num">1.</span> Пара ключей P-256</h2>
+      <p class="hint">Каждому прокси-клиенту (машина B) — своя пара ключей. Закрытый ключ остаётся на машине B, открытый регистрируется в конфиге сервера (машина A).</p>
+      <div class="actions">
+        <button class="btn" onclick="genKeys()">Сгенерировать пару ключей</button>
+      </div>
+      <div id="keys-result" style="margin-top:16px; display:none;">
+        <div class="field">
+          <label>client-private.pem (закрытый ключ — машина B)</label>
+          <textarea id="key-private" readonly></textarea>
+        </div>
+        <div class="field">
+          <label>client-public.pem (открытый ключ — машина A)</label>
+          <textarea id="key-public" readonly></textarea>
+        </div>
+        <div class="actions">
+          <button class="btn green" onclick="downloadText('client-private.pem', document.getElementById('key-private').value)">Скачать private</button>
+          <button class="btn green" onclick="downloadText('client-public.pem', document.getElementById('key-public').value)">Скачать public</button>
+          <button class="btn ghost" onclick="copyText(document.getElementById('key-private').value)">Копировать private</button>
+          <button class="btn ghost" onclick="copyText(document.getElementById('key-public').value)">Копировать public</button>
+        </div>
+        <p class="note">Сгенерированный открытый ключ автоматически подставляется на вкладку «Конфиг сервера».</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== CONFIG ===================== -->
+  <section id="tab-config" style="display:none;">
+    <div class="card">
+      <h2><span class="num">2.</span> Конфиг прокси-сервера (<code>server.yml</code>)</h2>
+      <p class="hint">Один клиент — одна пара ключей и список портов (UDP и TCP могут сосуществовать).</p>
+
+      <div class="row">
+        <div class="field">
+          <label>Имя клиента</label>
+          <input id="cfg-name" type="text" value="game" class="short">
+        </div>
+        <div class="field">
+          <label>Игровой IP (машина B)</label>
+          <input id="cfg-gameip" type="text" value="127.0.0.1" class="ip">
+        </div>
+        <div class="field">
+          <label>Порт туннеля</label>
+          <input id="cfg-tunnelport" type="number" value="5600" class="short">
+        </div>
+      </div>
+
+      <div class="row" style="align-items:center; margin-bottom:8px;">
+        <div class="check"><input type="checkbox" id="cfg-capture" checked><label for="cfg-capture">capture (перехват ответов UDP)</label></div>
+        <div class="check"><input type="checkbox" id="cfg-aliases"><label for="cfg-aliases">aliases (loopback-алиасы)</label></div>
+        <div class="spacer"></div>
+      </div>
+
+      <h2 style="margin-top:6px;">Правила (порты)</h2>
+      <table class="rules-table" id="rules-table">
+        <thead>
+          <tr><th style="width:110px;">Протокол</th><th>Публичный порт</th><th>Игровой порт <span style="font-weight:400;color:var(--muted)">(пусто = как публичный)</span></th><th></th></tr>
+        </thead>
+        <tbody id="rules-body"></tbody>
+      </table>
+      <div class="actions" style="margin-top:10px;">
+        <button class="btn ghost sm" onclick="addRule()">+ Добавить правило</button>
+      </div>
+
+      <h2 style="margin-top:20px;">Публичный ключ</h2>
+      <div class="radio" style="margin-bottom:10px;">
+        <label><input type="radio" name="keymode" value="inline" checked onchange="onKeyModeChange()"> Встроить PEM в конфиг</label>
+        <label><input type="radio" name="keymode" value="file" onchange="onKeyModeChange()"> Ссылаться на файл <code>client-public.pem</code></label>
+      </div>
+      <div class="field" id="cfg-key-inline-wrap">
+        <label>Открытый ключ (PEM)</label>
+        <textarea id="cfg-key" placeholder="Сгенерируйте ключ на вкладке «Ключи» или вставьте сюда PEM."></textarea>
+      </div>
+
+      <div class="actions" style="margin-top:16px;">
+        <button class="btn" onclick="buildConfig()">Сгенерировать server.yml</button>
+      </div>
+
+      <div id="config-result" style="display:none; margin-top:16px;">
+        <pre class="output" id="config-output"></pre>
+        <div class="actions">
+          <button class="btn green" onclick="downloadText('server.yml', document.getElementById('config-output').textContent)">Скачать server.yml</button>
+          <button class="btn ghost" onclick="copyText(document.getElementById('config-output').textContent)">Копировать</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== COMPOSE ===================== -->
+  <section id="tab-compose" style="display:none;">
+    <div class="card">
+      <h2><span class="num">3.</span> Docker Compose</h2>
+      <p class="hint">Образы уже собраны и публикуются в GitHub Container Registry — указываются тегом.</p>
+
+      <div class="row">
+        <div class="field">
+          <label>Режим</label>
+          <select id="dc-mode" onchange="onModeChange()">
+            <option value="local">Локально (обе машины на одной)</option>
+            <option value="server">Только сервер (машина A)</option>
+            <option value="client">Только клиент (машина B)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Порт туннеля</label>
+          <input id="dc-tunnel" type="number" value="5600" class="short">
+        </div>
+        <div class="field" id="dc-aip-wrap">
+          <label>IP машины A (для клиента)</label>
+          <input id="dc-aip" type="text" value="1.2.3.4" class="ip">
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="field">
+          <label>Образ сервера</label>
+          <input id="dc-serverimg" type="text" value="ghcr.io/cinkafox/proxify/server:sha-a79bcf8" style="width:380px;">
+        </div>
+        <div class="field">
+          <label>Образ клиента</label>
+          <input id="dc-clientimg" type="text" value="ghcr.io/cinkafox/proxify/client:sha-a79bcf8" style="width:380px;">
+        </div>
+      </div>
+
+      <div class="row" style="align-items:center;">
+        <div class="check"><input type="checkbox" id="dc-gamesrv"><label for="dc-gamesrv">Запустить тестовый игровой сервер в контейнере клиента (gamesrv.py, порт 7777)</label></div>
+      </div>
+
+      <div class="actions" style="margin-top:16px;">
+        <button class="btn" onclick="buildCompose()">Сгенерировать docker-compose.yml</button>
+      </div>
+
+      <div id="compose-result" style="display:none; margin-top:16px;">
+        <pre class="output" id="compose-output"></pre>
+        <div class="actions">
+          <button class="btn green" onclick="downloadText('docker-compose.yml', document.getElementById('compose-output').textContent)">Скачать docker-compose.yml</button>
+          <button class="btn ghost" onclick="copyText(document.getElementById('compose-output').textContent)">Копировать</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <p class="note" style="margin-top:24px;">
+    Порт туннеля не должен совпадать с публичными портами правил и портом метрик.
+    На машине A открываются публичные порты игроков и порт туннеля; машина B портов наружу не открывает.
+  </p>
+</div>
+
+<script>
+"use strict";
+
+// ---------- базовые утилиты ----------
+function bytesToBase64(bytes) {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function pem(label, der) {
+  const b64 = bytesToBase64(new Uint8Array(der));
+  const lines = b64.match(/.{1,64}/g).join("\n");
+  return "-----BEGIN " + label + "-----\n" + lines + "\n-----END " + label + "-----\n";
+}
+
+function downloadText(filename, text) {
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    flash("Скопировано в буфер обмена");
+  } catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    flash("Скопировано в буфер обмена");
+  }
+}
+
+let flashEl = null;
+function flash(msg) {
+  if (flashEl) flashEl.remove();
+  flashEl = document.createElement("div");
+  flashEl.textContent = msg;
+  flashEl.style.cssText =
+    "position:fixed;bottom:24px;right:24px;background:#1f8a4c;color:#fff;" +
+    "padding:10px 16px;border-radius:8px;font-size:13.5px;z-index:999;box-shadow:0 6px 20px rgba(0,0,0,.4)";
+  document.body.appendChild(flashEl);
+  setTimeout(() => { if (flashEl) flashEl.remove(); flashEl = null; }, 1800);
+}
+
+// ---------- вкладки ----------
+document.querySelectorAll(".tab").forEach(t => {
+  t.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
+    t.classList.add("active");
+    const id = t.getAttribute("data-tab");
+    ["keys", "config", "compose"].forEach(k => {
+      document.getElementById("tab-" + k).style.display = (k === id) ? "" : "none";
+    });
+  });
+});
+
+// ---------- ключи ----------
+let currentKeys = null;
+
+async function genKeys() {
+  try {
+    const kp = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"]
+    );
+    const privDer = await crypto.subtle.exportKey("pkcs8", kp.privateKey);
+    const pubDer = await crypto.subtle.exportKey("spki", kp.publicKey);
+    currentKeys = {
+      privatePem: pem("PRIVATE KEY", privDer),
+      publicPem: pem("PUBLIC KEY", pubDer),
+    };
+    document.getElementById("key-private").value = currentKeys.privatePem;
+    document.getElementById("key-public").value = currentKeys.publicPem;
+    document.getElementById("keys-result").style.display = "";
+    // подставляем открытый ключ на вкладку конфига
+    document.getElementById("cfg-key").value = currentKeys.publicPem;
+    flash("Ключи сгенерированы");
+  } catch (e) {
+    alert("Не удалось сгенерировать ключи: " + e.message + "\n\nWeb Crypto требует защищённый контекст (https:// или localhost/file://).");
+  }
+}
+
+// ---------- правила ----------
+function addRule(proto, pub, game) {
+  const tr = document.createElement("tr");
+  const protoSel = document.createElement("select");
+  protoSel.innerHTML = '<option value="udp">UDP</option><option value="tcp">TCP</option>';
+  protoSel.value = proto || "udp";
+  const pubInput = document.createElement("input");
+  pubInput.type = "number"; pubInput.min = 1; pubInput.max = 65535; pubInput.placeholder = "27015"; pubInput.value = pub || "";
+  const gameInput = document.createElement("input");
+  gameInput.type = "number"; gameInput.min = 1; gameInput.max = 65535; gameInput.placeholder = "= публичный"; gameInput.value = game || "";
+  const del = document.createElement("button");
+  del.className = "btn ghost sm"; del.textContent = "✕"; del.title = "Удалить";
+  del.onclick = () => tr.remove();
+
+  const tds = [protoSel, pubInput, gameInput, del];
+  tds.forEach(el => { const td = document.createElement("td"); td.appendChild(el); tr.appendChild(td); });
+  document.getElementById("rules-body").appendChild(tr);
+}
+
+function getRules() {
+  const out = [];
+  document.querySelectorAll("#rules-body tr").forEach(tr => {
+    const proto = tr.children[0].querySelector("select").value;
+    const pub = parseInt(tr.children[1].querySelector("input").value, 10);
+    const gameRaw = tr.children[2].querySelector("input").value.trim();
+    const game = gameRaw === "" ? null : parseInt(gameRaw, 10);
+    if (!pub || pub < 1 || pub > 65535) return;
+    if (game !== null && (game < 1 || game > 65535)) return;
+    out.push({ proto, pub, game });
+  });
+  return out;
+}
+
+function formatPortSpec(r) {
+  const isTcp = r.proto === "tcp";
+  const game = r.game == null ? r.pub : r.game;
+  let s = game === r.pub ? String(r.pub) : r.pub + ":" + game;
+  if (isTcp) s += " tcp";
+  return s;
+}
+
+// ---------- режим ключа ----------
+function onKeyModeChange() {
+  document.getElementById("cfg-key-inline-wrap").style.display =
+    (getKeyMode() === "inline") ? "" : "none";
+}
+function getKeyMode() {
+  return document.querySelector('input[name="keymode"]:checked').value;
+}
+
+// ---------- конфиг ----------
+function buildConfig() {
+  const name = (document.getElementById("cfg-name").value.trim() || "game").replace(/\s+/g, "-");
+  const gameIp = document.getElementById("cfg-gameip").value.trim() || "127.0.0.1";
+  const capture = document.getElementById("cfg-capture").checked;
+  const aliases = document.getElementById("cfg-aliases").checked;
+  const rules = getRules();
+  if (rules.length === 0) { alert("Добавьте хотя бы одно правило (порт)."); return; }
+
+  const keyMode = getKeyMode();
+  const pubKey = document.getElementById("cfg-key").value.trim();
+  let keyLine;
+  if (keyMode === "file") {
+    keyLine = "  publicKey: client-public.pem   # файл рядом с server.yml (или смонтирован в контейнер)";
+  } else {
+    if (!pubKey.includes("-----BEGIN")) { alert("Вставьте открытый ключ (PEM) на вкладке «Ключи» или в поле ниже."); return; }
+    keyLine = "  publicKey: |\n" + indent(pubKey.trim(), 4);
+  }
+
+  const portsStr = rules.map(formatPortSpec).join(", ");
+
+  const yaml =
+    name + ":\n" +
+    "  # публичный ключ этого клиента\n" +
+    keyLine + "\n" +
+    "  gameIp: " + gameIp + "\n" +
+    "  capture: " + bool(capture) + "\n" +
+    "  aliases: " + bool(aliases) + "\n" +
+    "  ports: \"" + portsStr + "\"\n";
+
+  showResult("config-result", "config-output", yaml);
+}
+
+function indent(text, spaces) {
+  const pad = " ".repeat(spaces);
+  return text.split("\n").map(l => pad + l).join("\n");
+}
+function bool(b) { return b ? "true" : "false"; }
+
+function showResult(wrapId, outId, text) {
+  document.getElementById(wrapId).style.display = "";
+  document.getElementById(outId).textContent = text;
+}
+
+// ---------- compose ----------
+function onModeChange() {
+  const mode = document.getElementById("dc-mode").value;
+  document.getElementById("dc-aip-wrap").style.display =
+    (mode === "server") ? "none" : "";
+}
+
+function buildCompose() {
+  const mode = document.getElementById("dc-mode").value;
+  const tunnel = document.getElementById("dc-tunnel").value || "5600";
+  const aip = document.getElementById("dc-aip").value.trim() || "1.2.3.4";
+  const serverImg = document.getElementById("dc-serverimg").value.trim();
+  const clientImg = document.getElementById("dc-clientimg").value.trim();
+  const gameSrv = document.getElementById("dc-gamesrv").checked;
+
+  const rules = getRules();
+  const udpPorts = rules.filter(r => r.proto === "udp").map(r => r.pub);
+  const tcpPorts = rules.filter(r => r.proto === "tcp").map(r => r.pub);
+
+  const isLocal = mode === "local";
+  const serverIp = isLocal ? "172.30.0.10" : aip;
+
+  // --- сервис сервера ---
+  const serverPorts = [];
+  udpPorts.forEach(p => serverPorts.push('      - "' + p + ':' + p + '/udp"'));
+  tcpPorts.forEach(p => serverPorts.push('      - "' + p + ':' + p + '/tcp"'));
+  serverPorts.push('      - "' + tunnel + ':' + tunnel + '/udp"   # порт туннеля');
+
+  const serverSvc = [
+    "  proxyserver:",
+    "    image: " + serverImg,
+    "    restart: unless-stopped",
+    "    command:",
+    '      - "--config"',
+    '      - "/app/server.yml"',
+    '      - "--tunnel-port"',
+    '      - "' + tunnel + '"',
+    "    volumes:",
+    '      - ./server.yml:/app/server.yml:ro',
+  ];
+  if (getKeyMode() === "file") {
+    serverSvc.push('      - ./client-public.pem:/app/client-public.pem:ro');
+  }
+  serverSvc.push("    ports:");
+  serverSvc.push.apply(serverSvc, serverPorts);
+  if (isLocal) {
+    serverSvc.push("    networks:");
+    serverSvc.push("      pxnet:");
+    serverSvc.push("        ipv4_address: 172.30.0.10");
+  }
+
+  // --- сервис клиента ---
+  const clientSvc = [
+    "  proxyclient:",
+    "    image: " + clientImg,
+    "    restart: unless-stopped",
+  ];
+  if (gameSrv) {
+    clientSvc.push('    entrypoint: ["/app/machine-b-entrypoint.sh"]   # запускает gamesrv.py (7777) + клиента');
+  }
+  clientSvc.push("    command:");
+  clientSvc.push('      - "--server"');
+  clientSvc.push('      - "' + serverIp + '"');
+  clientSvc.push('      - "--tunnel-port"');
+  clientSvc.push('      - "' + tunnel + '"');
+  clientSvc.push('      - "--key"');
+  clientSvc.push('      - "/app/client-private.pem"');
+  clientSvc.push("    volumes:");
+  clientSvc.push('      - ./client-private.pem:/app/client-private.pem:ro');
+  clientSvc.push("    cap_add:");
+  clientSvc.push("      - NET_RAW");
+  clientSvc.push("      - NET_ADMIN");
+  if (isLocal) {
+    clientSvc.push("    networks:");
+    clientSvc.push("      pxnet:");
+    clientSvc.push("        ipv4_address: 172.30.0.11");
+  }
+
+  let yaml = "# docker-compose.yml — Proxify\n";
+  if (mode === "server") {
+    yaml += "# Машина A (публичный прокси-сервер).\n# Файлы рядом: server.yml" +
+            (getKeyMode() === "file" ? " + client-public.pem" : "") + ".\n\nservices:\n" +
+            serverSvc.join("\n") + "\n";
+  } else if (mode === "client") {
+    yaml += "# Машина B (прокси-клиент).\n# Файл рядом: client-private.pem.\n\nservices:\n" +
+            clientSvc.join("\n") + "\n";
+  } else {
+    yaml += "# Локальная проверка: машина A и машина B на одной машине.\n" +
+            "# Файлы рядом: server.yml, client-private.pem" +
+            (getKeyMode() === "file" ? ", client-public.pem" : "") + ".\n\nservices:\n" +
+            serverSvc.join("\n") + "\n" + clientSvc.join("\n") + "\n" +
+            "networks:\n  pxnet:\n    driver: bridge\n    ipam:\n      config:\n        - subnet: 172.30.0.0/24\n";
+  }
+
+  showResult("compose-result", "compose-output", yaml);
+}
+
+// ---------- init ----------
+addRule("udp", 27015, 7777);
+addRule("tcp", 27555, 25565);
+onKeyModeChange();
+onModeChange();
+</script>
+</body>
+</html>
